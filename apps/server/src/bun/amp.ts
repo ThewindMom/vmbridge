@@ -2,7 +2,8 @@ import { Database } from "bun:sqlite";
 import type { AmpState } from "@vmbridge/contracts";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { ampSizes, dispatchAmp, listAmp } from "../amp.ts";
+import { ampSizes, dispatchAmp, listAmp, reconcileAmp, recoveryCopy, removeCopy } from "../amp.ts";
+import { AmpJournal } from "./amp-journal.ts";
 import { Encryption } from "../encryption.ts";
 import { compiled, databasePath, dataDir } from "../local.ts";
 import { Secrets, Settings } from "../settings.ts";
@@ -18,7 +19,7 @@ function ampConfig(dir: string) {
     const secrets = new Secrets(db, new Encryption(localKey(dir, false).key));
     const key = secrets.get("provider.agent37.apiKey");
     if (!key) throw new Error("Connect Agent37 in VM Bridge before starting the Amp provider.");
-    return { key, fallback: Settings.read(db, "ampFallbackSize") };
+    return { key, fallback: Settings.read(db, "ampFallbackSize"), snapshots: Settings.read(db, "ampSnapshots") };
   } finally {
     db.close();
   }
@@ -28,8 +29,12 @@ export async function ampCommand(command?: string) {
   const dir = dataDir();
   if (command === "sizes") return console.table(ampSizes);
   if (command && command !== "dispatch" && command !== "list") throw new Error("Use vmbridge amp [sizes|list|dispatch].");
-  const { key, fallback } = ampConfig(dir);
-  if (command === "dispatch") return dispatchAmp(key, process.env, fallback);
+  const { key, fallback, snapshots } = ampConfig(dir);
+  if (command === "dispatch") {
+    const db = new AmpJournal(dir);
+    try { await dispatchAmp(key, process.env, fallback, db, snapshots); } finally { db.close(); }
+    return;
+  }
   if (command === "list") return console.table(await listAmp(key));
   const child = launch(dir);
   const stop = () => child.kill("SIGTERM");
@@ -62,6 +67,14 @@ function launch(dir: string, dashboard?: { token: string; address: string }) {
     const output = dashboard ? "ignore" : "inherit";
     const child = Bun.spawn(args, { env, stdin: "ignore", stdout: output, stderr: output });
     void child.exited.then(() => rmSync(folder, { recursive: true, force: true }));
+    const scan = async () => {
+      const db = new AmpJournal(dir);
+      try { await reconcileAmp(ampConfig(dir).key, db); } finally { db.close(); }
+    };
+    const check = () => void scan().catch(() => console.error("Could not check Amp inventory."));
+    check();
+    const timer = setInterval(check, 120_000);
+    void child.exited.then(() => clearInterval(timer));
     return child;
   } catch (error) {
     rmSync(folder, { recursive: true, force: true });
@@ -76,6 +89,15 @@ export class AmpConnector {
   private child?: ReturnType<typeof launch>;
 
   constructor(private dir: string, private secrets: Secrets, private changed: () => void) {}
+
+  async lifecycle(snapshots: boolean, action?: { id: string } | { name: string }) {
+    const db = new AmpJournal(this.dir);
+    try {
+      if (action && "id" in action) await recoveryCopy(ampConfig(this.dir).key, db, action.id);
+      else if (action) await removeCopy(ampConfig(this.dir).key, db, action.name);
+      return db.report(snapshots);
+    } finally { db.close(); }
+  }
 
   start(pasted?: string) {
     const token = pasted ?? this.secrets.get(secret);

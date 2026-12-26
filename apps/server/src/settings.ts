@@ -37,6 +37,7 @@ export interface SettingValues {
   /** Where Capy's sandboxes run (see capy.ts). */
   capyProvider: ProviderId | null;
   ampFallbackSize: string;
+  ampSnapshots: boolean;
   /** Exact npm `t3` version for new VMs; null resolves the latest release when a VM is created. */
   t3Version: string | null;
   /** The GitHub account VM Bridge's token belongs to. The token itself is the `github.token` secret. */
@@ -138,6 +139,7 @@ const defaults: { [K in keyof SettingValues]: () => SettingValues[K] } = {
   pickVms: () => false,
   capyProvider: () => null,
   ampFallbackSize: () => "small",
+  ampSnapshots: () => false,
   t3Version: () => null,
   github: () => null,
   shellSequence: () => 0,

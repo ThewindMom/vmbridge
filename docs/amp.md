@@ -39,8 +39,42 @@ is separate from VM Bridge's managed fleet and budget. Disconnecting forgets the
 Use `vmbridge amp list` to see the orbs this integration owns in the connected account. It does not adopt
 machines from another dispatcher. Keep the same Agent37 workspace connected until its orbs are deleted.
 Pausing requests Agent37 sleep. A wake can cold-boot if memory restoration fails. Amp starts a fresh
-bootstrap on each spawn. Project snapshots, custom images and in-place size changes are not supported.
+bootstrap on each spawn. To change sizes use **Change Orb** in Amp. This replaces the instance rather than
+resizing it in place. The provider does not support custom images.
 
 Sleeping orbs still bill for disk. Deleting a thread or enabling Amp's **Idle Orb Cleanup** sends a delete job.
 Stopping the connector does not remove or pause instances. If setup fails after provisioning, check the list
 and the Agent37 dashboard for billable instances. A background process ID confirms launch, not Amp connectivity.
+
+In [Amp provider settings](https://ampcode.com/settings/orbs), edit the provider to register the size names
+shown in **Accounts → Amp → Set up sizes and idle cleanup**. The provider's default type is independent of
+the account's Default Orb. [Idle cleanup](https://ampcode.com/docs/orbs/self-hosted#idle-orb-cleanup) is
+off by default. Its 3–30 day threshold also applies to old threads immediately. Amp saves eligible Git work
+before idle deletion and swaps, but self-hosted orbs lose ignored files and non-repository data, including
+`.amp/in/orb-backup/`. Archiving pauses the machine; it does not delete the disk.
+
+## Review and recovery
+
+While the provider runs, VM Bridge compares Agent37 with its local `amp.sqlite` journal at startup and
+every two minutes. Refresh the Amp tab to see the last scan and recent events. A missing local record can
+mean an orb predates the journal. Check the thread and instance ID before acting. The scan cannot tell
+whether a thread still exists in Amp. It never deletes machines based on inactivity or an inventory mismatch.
+Only an Amp delete job can start retries. The connector retries up to five times for the original instance
+after rechecking ownership. A new spawn or pause cancels the pending deletion. Keep one provider per data
+directory and Agent37 workspace. Keep the journal when moving the controller.
+
+**Project snapshots** are off by default. Enable them only if everyone who can use the project snapshot
+may read the entire setup disk, including credentials. When Amp requests a snapshot on pause, VM Bridge
+sleeps the instance and saves a private Agent37 filesystem template. New orbs reuse it only for the same
+Amp snapshot ID and size. A missing or incompatible copy falls back to the base template. Normal wakes use
+the original disk. Snapshots do not preserve processes.
+
+Before deleting or swapping an orb, **Save recovery copy** captures its current filesystem separately.
+Flush databases first and wait for **ready**. To recover, create a separate instance in Agent37 from the
+listed recovery template with its original runtime, region and disk size, then copy out the files you need.
+VM Bridge never automatically shares recovery copies with new threads.
+
+[Agent37 charges $0.08 per GB per month](https://www.agent37.com/docs/agents-api/instances/snapshot)
+for stored copies. A funded wallet is required. Disabling snapshots, deleting a thread or clearing Amp's
+snapshot cache does not remove Agent37 templates. Use **Remove** under **Stored copies** to stop storage
+charges. Removing a copy is permanent and does not remove instances already created from it.

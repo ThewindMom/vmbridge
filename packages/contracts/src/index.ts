@@ -329,6 +329,15 @@ export interface AmpOrb {
 
 export type AmpState = "off" | "connecting" | "connected" | "failed";
 
+export interface AmpLifecycle {
+  snapshots: boolean;
+  checked: number | null;
+  failed: boolean;
+  review: { orb: string; id: string; reason: string }[];
+  events: { at: number; orb: string; id: string; action: string }[];
+  copies: { name: string; kind: string; orb: string; status: string; bytes: number | null }[];
+}
+
 export interface AmpSizes {
   fallback: string;
   sizes: { name: string; type: "default" | "vm" | "performance"; cpu: number; memory: number; disk: number; runningHourly: number; asleepHourly: number }[];

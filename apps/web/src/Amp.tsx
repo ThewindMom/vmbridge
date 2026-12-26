@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import type { AmpOrb, AmpSizes, AmpState } from "@vmbridge/contracts";
+import type { AmpLifecycle, AmpOrb, AmpSizes, AmpState } from "@vmbridge/contracts";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { hoursPerMonth } from "@/lib/vm-status";
 import { Badge } from "@/components/ui/badge";
@@ -115,6 +115,12 @@ function SizePicker() {
           </RadioGroup>
         </div>
         <p className="text-xs text-muted-foreground">Agent37 estimates in USD for 730 hours running or sleeping. Disk is included in both.</p>
+        <details className="text-sm">
+          <summary className="cursor-pointer font-medium">Set up sizes and idle cleanup in Amp</summary>
+          <p className="mt-2 text-muted-foreground">In <a className="underline" href="https://ampcode.com/settings/orbs" target="_blank" rel="noreferrer">Amp settings</a>, edit this provider. Add these names under Orb types and choose a default type. Leave Default Orb unchanged.</p>
+          <p className="my-2 select-all font-mono text-xs leading-5">{sizes.map(({ name }) => <span key={name} className="inline-block pr-2">{name} </span>)}</p>
+          <p className="text-muted-foreground">Idle Orb Cleanup is optional (3–30 days). Seven days also applies to orbs already idle that long. Save non-Git files first. Archiving alone only pauses an orb.</p>
+        </details>
         {selected !== saved && (
           <div className="flex flex-wrap items-center justify-between gap-3">
             <p className="text-sm" aria-live="polite">{selected.name} costs {monthly(Math.abs(delta))} {delta < 0 ? "less" : "more"} per month running than {fallback}.</p>
@@ -132,37 +138,193 @@ function SizePicker() {
 
 function Orbs() {
   const [rows, setRows] = useState<AmpOrb[] | null>(null);
+  const [report, setReport] = useState<AmpLifecycle | null>();
+  const action = useAction();
+  const change = (method: string, body: object) =>
+    void action.run(async () => {
+      setReport(await api<AmpLifecycle>("/amp/lifecycle", { method, body }));
+    });
   const [error, setError] = useState(false);
   const [revision, refresh] = useState(0);
   useEffect(() => {
     let active = true;
-    void api<AmpOrb[]>("/amp").then((next) => { if (active) setRows(next); }, () => { if (active) setError(true); });
-    return () => { active = false; };
+    void api<AmpOrb[]>("/amp").then(
+      (next) => {
+        if (active) setRows(next);
+      },
+      () => {
+        if (active) setError(true);
+      },
+    );
+    void api<AmpLifecycle>("/amp/lifecycle").then(
+      (next) => {
+        if (active) setReport(next);
+      },
+      () => {
+        if (active) setReport(null);
+      },
+    );
+    return () => {
+      active = false;
+    };
   }, [revision]);
   return (
-    <Section title="Agent37 orbs" icon={<ProviderLogo id="agent37" className="size-6" />} actions={
-      <Button variant="outline" size="sm" disabled={!rows && !error} onClick={() => { setRows(null); setError(false); refresh(revision + 1); }}>Refresh</Button>
-    }>
-      {error ? <FieldError>Couldn’t load orbs. Check your Agent37 connection and refresh.</FieldError> : !rows ? <p role="status">Loading orbs…</p> : !rows.length ? (
-        <p className="text-sm text-muted-foreground">No orbs yet. Choose this provider in Amp when you start a thread.</p>
-      ) : (
+    <>
+      <Section
+        title="Agent37 orbs"
+        icon={<ProviderLogo id="agent37" className="size-6" />}
+        actions={
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={action.busy || (!rows && !error)}
+            onClick={() => {
+              setRows(null);
+              setError(false);
+              refresh(revision + 1);
+            }}
+          >
+            Refresh
+          </Button>
+        }
+      >
+        {error ? (
+          <FieldError>Couldn’t load orbs. Check your Agent37 connection and refresh.</FieldError>
+        ) : !rows ? (
+          <p role="status">Loading orbs…</p>
+        ) : !rows.length ? (
+          <p className="text-sm text-muted-foreground">No orbs yet. Choose this provider in Amp when you start a thread.</p>
+        ) : (
+          <>
+            {rows.map(({ id, orb, size, resources, status, hourly }) => (
+              <Item key={id} variant="outline" className="max-sm:flex-col max-sm:items-stretch">
+                <ItemContent className="min-w-0">
+                  <ItemTitle className="max-w-full break-all">{orb}</ItemTitle>
+                  <p className="text-sm text-muted-foreground">
+                    {size ?? "Unknown size"}
+                    {resources && ` · ${resources.cpu} vCPU · ${resources.memory} GB RAM · ${resources.disk} GB disk`}
+                  </p>
+                  <p className="text-xs text-muted-foreground">Instance {id}</p>
+                  {report && ["running", "sleeping", "stopped"].includes(status) && (
+                    <ConfirmButton
+                      className="self-start text-foreground"
+                      label="Save recovery copy"
+                      title={`Save a copy of ${id}?`}
+                      disabled={action.busy}
+                      onConfirm={() => change("POST", { id })}
+                    >
+                      Agent37 stores the entire filesystem, including credentials and ignored files, for $0.08 per GB per month until you delete the
+                      template. Restore it manually in Agent37.
+                    </ConfirmButton>
+                  )}
+                </ItemContent>
+                <div className="flex items-center justify-between gap-1 sm:flex-col sm:items-end">
+                  <Badge variant="secondary" className="capitalize">
+                    {status}
+                  </Badge>
+                  <span className="text-sm tabular-nums">{rate(hourly)}</span>
+                </div>
+              </Item>
+            ))}
+            <p className="text-sm text-muted-foreground">
+              Estimated at Agent37’s standard rates. Sleeping, stopped and waking orbs only pay for disk.
+            </p>
+          </>
+        )}
+        {action.error && <FieldError>{action.error}</FieldError>}
+      </Section>
+      {report ? (
         <>
-          {rows.map(({ id, orb, size, resources, status, hourly }) => (
-            <Item key={id} variant="outline" className="max-sm:flex-col max-sm:items-stretch">
-              <ItemContent className="min-w-0">
-                <ItemTitle className="max-w-full break-all">{orb}</ItemTitle>
-                <p className="text-sm text-muted-foreground">{size ?? "Unknown size"}{resources && ` · ${resources.cpu} vCPU · ${resources.memory} GB RAM · ${resources.disk} GB disk`}</p>
-                <p className="text-xs text-muted-foreground">Instance {id}</p>
-              </ItemContent>
-              <div className="flex items-center justify-between gap-1 sm:flex-col sm:items-end">
-                <Badge variant="secondary" className="capitalize">{status}</Badge>
-                <span className="text-sm tabular-nums">{rate(hourly)}</span>
+          <Section title="Lifecycle" actions={<Badge variant="secondary">{report.review.length} to review</Badge>}>
+            {report.failed && <FieldError>Last check failed. The records below may be out of date.</FieldError>}
+            <p className="text-sm text-muted-foreground">
+              {report.checked ? `Last checked ${new Date(report.checked).toLocaleString()}.` : "No inventory check yet."} The connector checks every
+              two minutes. It only retries deletions requested by Amp.
+            </p>
+            {report.review.map(({ id, orb, reason }) => (
+              <Item key={id} variant="outline">
+                <ItemContent className="min-w-0">
+                  <ItemTitle>{reason}</ItemTitle>
+                  <p className="break-all text-xs text-muted-foreground">
+                    {orb} · {id}
+                  </p>
+                </ItemContent>
+              </Item>
+            ))}
+            {!!report.events.length && (
+              <details className="text-sm">
+                <summary className="cursor-pointer font-medium">Recent events</summary>
+                <ol className="mt-2 max-h-72 divide-y overflow-auto">
+                  {report.events.map(({ at, orb, id, action }, i) => (
+                    <li className="py-2" key={i}>
+                      <div className="flex flex-wrap items-center justify-between gap-1">
+                        <span>{action}</span>
+                        <time className="text-xs text-muted-foreground">{new Date(at).toLocaleString()}</time>
+                      </div>
+                      <p className="break-all text-xs text-muted-foreground">
+                        {orb}
+                        {id && ` · ${id}`}
+                      </p>
+                    </li>
+                  ))}
+                </ol>
+              </details>
+            )}
+          </Section>
+          <Section title="Project snapshots" actions={<Badge variant="secondary">{report.snapshots ? "On" : "Off"}</Badge>}>
+            <p className="text-sm text-muted-foreground">
+              Reuse prepared files for new orbs of the same size when Amp requests a snapshot. Agent37 charges $0.08 per GB per month until you delete
+              each copy.
+            </p>
+            {report.snapshots ? (
+              <Button className="self-start" size="sm" variant="outline" disabled={action.busy} onClick={() => change("PUT", { snapshots: false })}>
+                Turn off snapshots
+              </Button>
+            ) : (
+              <ConfirmButton
+                className="self-start text-foreground"
+                label="Enable snapshots"
+                title="Save project files on Agent37?"
+                disabled={action.busy}
+                onConfirm={() => change("PUT", { snapshots: true })}
+              >
+                Each snapshot includes the whole disk, including setup credentials. Other threads using this project snapshot can read those files.
+                Turning this off leaves stored copies billable.
+              </ConfirmButton>
+            )}
+            {report.copies.length > 0 && (
+              <div className="divide-y text-sm">
+                <h3 className="pb-2 font-medium">Stored copies</h3>
+                {report.copies.map(({ name, kind, orb, status, bytes }) => (
+                  <div key={name} className="flex flex-wrap items-center gap-2 py-3">
+                    <div className="min-w-48 flex-1 break-all">
+                      <p className="capitalize">
+                        {kind} · {status}
+                        {bytes !== null && <span className="normal-case"> · {(bytes / 2 ** 30).toFixed(2)} GB</span>}
+                      </p>
+                      <p className="text-xs text-muted-foreground">
+                        {orb}
+                        <br />
+                        {name}
+                      </p>
+                    </div>
+                    <ConfirmButton
+                      label="Remove"
+                      title={`Remove this ${kind} copy?`}
+                      disabled={action.busy || status === "unexpected template"}
+                      onConfirm={() => change("DELETE", { name })}
+                    >
+                      This permanently removes the Agent37 template {name}. Existing machines keep their files.
+                    </ConfirmButton>
+                  </div>
+                ))}
               </div>
-            </Item>
-          ))}
-          <p className="text-sm text-muted-foreground">Estimated at Agent37’s standard rates. Sleeping, stopped and waking orbs only pay for disk.</p>
+            )}
+          </Section>
         </>
+      ) : (
+        report === null && <FieldError>Lifecycle records unavailable. Refresh to try again.</FieldError>
       )}
-    </Section>
+    </>
   );
 }

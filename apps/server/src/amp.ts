@@ -1,4 +1,5 @@
-import type { AmpOrb, AmpSizes } from "@vmbridge/contracts";
+import type { AmpLifecycle, AmpOrb, AmpSizes } from "@vmbridge/contracts";
+import type { AmpJournal } from "./bun/amp-journal.ts";
 import { agent37Rates, vmCompute } from "./providers/agent37.ts";
 import { quote } from "./vm/runtime.ts";
 
@@ -40,6 +41,7 @@ function agent37(key: string, signal: AbortSignal) {
         method, signal, headers, redirect: "error", body: JSON.stringify(body),
       });
       if (method === "DELETE" && (response.ok || response.status === 404)) return undefined as T;
+      if (response.status === 404 && method === "GET" && path.startsWith("/templates/vmb-")) return null as T;
       // A wake can race a checkpoint. Only retry requests Agent37 explicitly refused.
       const result = await response.json().catch(() => null);
       if (response.ok && result) return result as T;
@@ -80,48 +82,246 @@ export async function listAmp(key: string): Promise<AmpOrb[]> {
     if (!resources && !spec) return { ...row, resources: null, hourly: null };
     const { cpu, memory, disk } = resources ?? spec!;
     const { runningHourly, asleepHourly } = prices(type ?? spec?.type, { cpu, memory, disk });
-    const hourly = ["sleeping", "stopped", "waking"].includes(status) ? asleepHourly
-      : ["running", "starting", "restarting", "updating", "stopping"].includes(status) ? runningHourly : null;
+    const hourly = ["sleeping", "stopped", "waking"].includes(status)
+      ? asleepHourly
+      : ["running", "starting", "restarting", "updating", "stopping"].includes(status)
+        ? runningHourly
+        : null;
     return { ...row, resources: { cpu, memory, disk }, hourly };
   });
 }
 
-/** One job per invocation, with a single deadline below Amp's five-minute limit. */
-export async function dispatchAmp(key: string, env: Record<string, string | undefined>, fallback: string) {
-  const { ORB_ID: orb, ORB_OPERATION: op, ORB_TOKEN: token } = env;
-  if (!orb || !/^amp-[a-z0-9-]{1,180}$/i.test(orb) || !["spawn", "pause", "delete"].includes(op ?? "")) {
+type Request37 = ReturnType<typeof agent37>;
+interface Snapshot {
+  name: string;
+  status: string;
+  revision: number;
+  scope: string;
+  public: boolean;
+  mode: string;
+  revisions?: { revision: number; size_bytes: number | null; snapshot_id: string | null }[];
+}
+
+async function inspectCopy(db: AmpJournal, request: Request37, name: string) {
+  const copy = await request<Snapshot | null>("GET", `/templates/${name}`);
+  if (!copy) {
+    db.run("UPDATE copies SET status='missing',bytes=NULL WHERE name=?", name);
+    return;
+  }
+  // Never boot a replacement revision, public template, or memory image with another executor in it.
+  const saved = db.one<{ snapshot: string | null }>("SELECT snapshot FROM copies WHERE name=?", name);
+  const revision = copy.revisions?.[0];
+  const valid =
+    saved &&
+    revision?.snapshot_id &&
+    (!saved.snapshot || saved.snapshot === revision.snapshot_id) &&
+    copy.name === name &&
+    copy.scope === "workspace" &&
+    copy.public === false &&
+    copy.mode === "filesystem" &&
+    copy.revision === 1;
+  const status = valid ? copy.status : "unexpected template";
+  db.run(
+    "UPDATE copies SET status=?,bytes=?,snapshot=coalesce(snapshot,?) WHERE name=?",
+    status,
+    revision?.size_bytes ?? null,
+    valid ? revision.snapshot_id : null,
+    name,
+  );
+  if (status === "ready" || status === "saving") return `${name}@1`;
+}
+
+async function saveCopy(db: AmpJournal, request: Request37, orb: string, id: string, cache: string | null) {
+  const kind = cache ? "project" : "recovery";
+  const name = `vmb-${kind}-${crypto.randomUUID()}`;
+  db.run("INSERT INTO copies VALUES(?,?,?,?,?,'requested',NULL,NULL)", name, kind, orb, id, cache);
+  await request("POST", `/instances/${id}/snapshot`, { name, mode: "filesystem" });
+  if (!(await inspectCopy(db, request, name))) throw new Error("Agent37 did not return a private filesystem snapshot.");
+  db.event(orb, id, `Saved ${kind} snapshot`);
+}
+
+export async function recoveryCopy(key: string, db: AmpJournal, id: string) {
+  const request = agent37(key, AbortSignal.timeout(60_000));
+  const vm = (await orbs(request)).find((item) => item.id === id);
+  if (!vm || !/^[a-z0-9]+$/i.test(id)) throw new Error("Unknown Amp instance.");
+  const orb = vm.metadata!.amp_orb!;
+  await db.exclusive(orb, () => saveCopy(db, request, orb, id, null));
+}
+
+export async function removeCopy(key: string, db: AmpJournal, name: string) {
+  const row = db.one<{ orb: string; source: string }>("SELECT orb,source FROM copies WHERE name=?", name);
+  if (!row || !/^vmb-(project|recovery)-[a-f0-9-]{36}$/.test(name)) throw new Error("Unknown Amp snapshot.");
+  const request = agent37(key, AbortSignal.timeout(30_000));
+  await db.exclusive(row.orb, async () => {
+    await inspectCopy(db, request, name);
+    const copy = db.one<{ status: string; snapshot: string | null }>("SELECT status,snapshot FROM copies WHERE name=?", name)!;
+    if (copy.status !== "missing") {
+      if (!copy.snapshot || copy.status === "unexpected template") throw new Error("Snapshot identity changed. Check Agent37.");
+      await request("DELETE", `/templates/${name}`);
+    }
+    db.run("DELETE FROM copies WHERE name=?", name);
+    db.event(row.orb, row.source, "Removed snapshot");
+  });
+}
+
+interface Machine {
+  id: string;
+  orb: string;
+  expected: string;
+  attempts: number;
+}
+
+export async function reconcileAmp(key: string, db: AmpJournal) {
+  const request = agent37(key, AbortSignal.timeout(90_000));
+  const review: AmpLifecycle["review"] = [];
+  try {
+    const instances = await orbs(request);
+    const known = db.all<Machine>("SELECT * FROM machines");
+    for (const vm of instances) {
+      const { id, status } = vm;
+      const orb = vm.metadata!.amp_orb!;
+      const row = known.find((m) => m.id === id && m.orb === orb);
+      if (instances.filter((m) => m.metadata?.amp_orb === orb).length > 1) {
+        review.push({ orb, id, reason: "Duplicate orb ID" });
+      } else if (!row) {
+        review.push({ orb, id, reason: "No local dispatch record" });
+      } else if (row.expected === "delete") {
+        if (row.attempts >= 5) {
+          review.push({ orb, id, reason: "Delete retries exhausted" });
+          continue;
+        }
+        try {
+          await db.exclusive(orb, async () => {
+            // A newer spawn or pause cancels an earlier delete, even on the same instance.
+            if (!db.run("UPDATE machines SET attempts=attempts+1 WHERE id=? AND orb=? AND expected='delete' AND attempts<5", id, orb)) return;
+            if (!/^[a-z0-9]+$/i.test(id)) throw new Error("Invalid instance ID.");
+            const current = await request<Instance>("GET", `/instances/${id}`);
+            if (current.id !== id || current.metadata?.controller !== owner || current.metadata.amp_orb !== orb)
+              throw new Error("Ownership changed.");
+            await request("DELETE", `/instances/${id}`);
+            db.run("DELETE FROM machines WHERE id=?", id);
+            db.event(orb, id, "Delete retry succeeded");
+          });
+        } catch {
+          review.push({ orb, id, reason: "Delete pending" });
+          db.event(orb, id, "Delete retry deferred");
+        }
+      } else if (row.expected !== status && !(row.expected === "sleeping" && status === "stopped")) {
+        review.push({ orb, id, reason: `Expected ${row.expected}, found ${status}` });
+      }
+    }
+    for (const { id, orb, expected } of known) {
+      if (instances.some((vm) => vm.id === id && vm.metadata?.amp_orb === orb)) continue;
+      if (expected === "delete") db.run("DELETE FROM machines WHERE id=? AND expected='delete'", id);
+      else review.push({ orb, id, reason: "Missing from Agent37" });
+    }
+    for (const { name } of db.all<{ name: string }>("SELECT name FROM copies WHERE status != 'missing'")) {
+      await inspectCopy(db, request, name);
+    }
+    db.run("INSERT OR REPLACE INTO scan VALUES(1,?,0,?)", Date.now(), JSON.stringify(review));
+  } catch {
+    db.run("INSERT INTO scan VALUES(1,NULL,1,'[]') ON CONFLICT(singleton) DO UPDATE SET failed=1");
+  }
+}
+
+export async function dispatchAmp(key: string, env: Record<string, string | undefined>, fallback: string, db: AmpJournal, snapshots = false) {
+  const { ORB_ID: orb, ORB_OPERATION: op } = env;
+  if (!orb || !/^amp-[a-z0-9-]{1,180}$/i.test(orb) || (op !== "spawn" && op !== "pause" && op !== "delete")) {
     throw new Error("Expected a spawn, pause or delete job from Amp with a valid orb ID.");
   }
-  const request = agent37(key, AbortSignal.timeout(285_000));
+  const snapshot = snapshots && env.ORB_SNAPSHOT_ID;
+  const request = agent37(key, AbortSignal.timeout(op === "pause" && snapshot ? 585_000 : 285_000));
+  await db.exclusive(orb, async () => {
+    if (op !== "delete") db.run("UPDATE machines SET expected='review' WHERE orb=? AND expected='delete'", orb);
+    try {
+      await dispatch(request, db, { orb, op, fallback, snapshot, token: env.ORB_TOKEN, type: env.ORB_TYPE, image: env.ORB_IMAGE, url: env.AMP_URL });
+    } catch (error) {
+      db.event(orb, "", `${op} failed`);
+      throw error;
+    }
+  });
+}
+
+interface Job {
+  orb: string;
+  op: "spawn" | "pause" | "delete";
+  fallback: string;
+  snapshot?: string | false;
+  token?: string;
+  type?: string;
+  image?: string;
+  url?: string;
+}
+
+async function dispatch(request: Request37, db: AmpJournal, job: Job) {
+  const { orb, op, token, snapshot } = job;
   const matches = (await orbs(request)).filter((vm) => vm.metadata?.amp_orb === orb);
   if (matches.length > 1) throw new Error("More than one instance owns this orb. Check vmbridge amp list.");
   let vm = matches[0];
-  const size = env.ORB_TYPE || vm?.metadata?.size || fallback;
+  const size = (op === "spawn" && job.type) || vm?.metadata?.size || job.fallback;
   const spec = ampSizes.get(size);
+  const cache = snapshot ? JSON.stringify([snapshot, size]) : null;
   if (!vm) {
-    if (op !== "spawn") return;
-    if (!spec || !token || env.ORB_IMAGE !== image) throw new Error("Expected a known Amp size, spawn credential and the standard Amp image.");
+    if (op !== "spawn") {
+      if (op === "delete") db.run("DELETE FROM machines WHERE orb=?", orb);
+      return;
+    }
+    if (!spec || !token || job.image !== image) throw new Error("Expected a known Amp size, spawn credential and the standard Amp image.");
     const template = await request<{ image_ref: string; revision: number; entrypoint: string[] }>("GET", "/templates/amp-orb");
-    if (template.image_ref !== image || template.entrypoint?.length !== 2 || template.entrypoint[0] !== "sleep" || template.entrypoint[1] !== "infinity" || !Number.isInteger(template.revision)) {
+    if (
+      template.image_ref !== image ||
+      template.entrypoint?.length !== 2 ||
+      template.entrypoint[0] !== "sleep" ||
+      template.entrypoint[1] !== "infinity" ||
+      !Number.isInteger(template.revision)
+    ) {
       throw new Error("Check the amp-orb image and entrypoint in Agent37.");
     }
     const { type, ...resources } = spec;
-    vm = await request<Instance>("POST", "/instances", {
-      name: orb, template: `amp-orb@${template.revision}`, region: "us", type, resources, mount_path: mount,
-      metadata: { controller: owner, amp_orb: orb, size },
-    }, `${owner}-${orb}`);
+    const saved = cache && db.one<{ name: string }>("SELECT name FROM copies WHERE cache=? ORDER BY rowid DESC LIMIT 1", cache);
+    const pin = saved && (await inspectCopy(db, request, saved.name));
+    vm = await request<Instance>(
+      "POST",
+      "/instances",
+      {
+        name: orb,
+        template: pin || `amp-orb@${template.revision}`,
+        region: "us",
+        type,
+        resources,
+        mount_path: mount,
+        metadata: { controller: owner, amp_orb: orb, size },
+      },
+      `${owner}-${orb}`,
+    );
+    if (pin) db.event(orb, vm.id, "Restored project snapshot");
   }
   if (!/^[a-z0-9]+$/i.test(vm.id) || vm.metadata?.controller !== owner || vm.metadata.amp_orb !== orb) {
     throw new Error("Agent37 returned an unexpected instance.");
   }
   const path = `/instances/${vm.id}`;
-  if (op === "delete") return request<void>("DELETE", path);
+  const id = vm.id;
+  const expected = op === "spawn" ? "running" : op === "pause" ? "sleeping" : "delete";
+  db.run("INSERT OR REPLACE INTO machines(id,orb,expected) VALUES(?,?,?)", id, orb, expected);
+  if (op === "delete") {
+    await request("DELETE", path);
+    db.run("DELETE FROM machines WHERE id=?", id);
+    db.event(orb, id, "Deleted");
+    return;
+  }
   if (op === "spawn" && (!token || !spec || vm.metadata.size !== size)) {
     throw new Error("Missing spawn credential or size mismatch. Use Change Orb to replace the orb.");
   }
   let transition = false;
   for (;;) {
-    if (op === "pause" && ["sleeping", "stopped"].includes(vm.status)) return;
+    if (op === "pause" && ["sleeping", "stopped"].includes(vm.status)) {
+      db.event(orb, id, "Paused");
+      if (cache) {
+        const previous = db.one<{ name: string }>("SELECT name FROM copies WHERE source=? AND cache=? ORDER BY rowid DESC LIMIT 1", id, cache);
+        if (!previous || !(await inspectCopy(db, request, previous.name))) await saveCopy(db, request, orb, id, cache);
+      }
+      return;
+    }
     if (op === "spawn" && vm.status === "running") break;
     if (!transition && ["running", "stopped", "sleeping"].includes(vm.status)) {
       const action = op === "pause" ? "sleep" : "start";
@@ -137,7 +337,8 @@ export async function dispatchAmp(key: string, env: Record<string, string | unde
     vm = await request<Instance>("GET", path);
   }
   // Exec defaults to the image's user. Keep the credential out of the instance's persistent configuration.
-  const command = `test "$(id -un)" = user && cd /home/user && export ORB_TOKEN=${quote(token!)} AMP_URL=${quote(env.AMP_URL || "https://ampcode.com")} && exec amp orb bootstrap`;
+  const command = `test "$(id -un)" = user && cd /home/user && export ORB_TOKEN=${quote(token!)} AMP_URL=${quote(job.url || "https://ampcode.com")} && exec amp orb bootstrap`;
   const result = await request<{ pid: number }>("POST", `${path}/exec`, { command, background: true });
   if (!(result.pid > 0)) throw new Error("Agent37 did not acknowledge the Amp bootstrap process.");
+  db.event(orb, id, matches.length ? "Resumed" : "Created");
 }

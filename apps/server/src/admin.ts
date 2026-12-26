@@ -422,6 +422,25 @@ export class Admin {
       return changed ? json(changed) : json({ error: "Not found." }, 404);
     }
 
+    if (path === "/amp/lifecycle" && this.deps.amp) {
+      const { amp } = this.deps;
+      if (method === "PUT") {
+        const { snapshots } = await body(request);
+        if (typeof snapshots !== "boolean") throw new BadRequest("Choose whether to save project snapshots.");
+        settings.set("ampSnapshots", snapshots);
+      }
+      if (method === "POST") {
+        const id = text((await body(request)).id, "Instance ID");
+        if (!/^[a-z0-9]+$/i.test(id)) throw new BadRequest("Choose an Amp instance.");
+        return json(await amp.lifecycle(settings.get("ampSnapshots"), { id }));
+      }
+      if (method === "DELETE") {
+        const name = text((await body(request)).name, "Snapshot name");
+        return json(await amp.lifecycle(settings.get("ampSnapshots"), { name }));
+      }
+      if (method === "GET" || method === "PUT") return json(await amp.lifecycle(settings.get("ampSnapshots")));
+    }
+
     if (path === "/amp/sizes" && this.deps.amp) {
       if (method === "GET") return json({ fallback: settings.get("ampFallbackSize"), sizes: ampCatalog });
       if (method === "PUT") {
