@@ -1,9 +1,9 @@
-import type { AmpOrb } from "@vmbridge/contracts";
+import type { AmpOrb, AmpSizes } from "@vmbridge/contracts";
 import { agent37Rates, vmCompute } from "./providers/agent37.ts";
 import { quote } from "./vm/runtime.ts";
 
 // The SDK's create validates only the four default shapes and cannot set mount_path.
-const shape = (type: string, cpu: number, memory: number, disk: number) => ({ type, cpu, memory, disk });
+const shape = (type: "default" | "vm" | "performance", cpu: number, memory: number, disk: number) => ({ type, cpu, memory, disk });
 export const ampSizes = new Map([
   ["small", shape("default", 2, 4, 12)],
   ["medium", shape("default", 4, 8, 20)],
@@ -59,36 +59,45 @@ async function orbs(request: ReturnType<typeof agent37>) {
   return data.filter((vm) => vm.metadata?.controller === owner && vm.metadata.amp_orb);
 }
 
+function prices(type: string | undefined, { cpu, memory, disk }: NonNullable<AmpOrb["resources"]>) {
+  const multiplier = type === "performance" ? 4 : type === "vm" ? vmCompute : type === "default" ? 1 : null;
+  const asleepHourly = disk * agent37Rates.diskGibHour;
+  const compute = cpu * agent37Rates.vcpuHour + memory * agent37Rates.gibHour;
+  return { asleepHourly, runningHourly: multiplier === null ? null : asleepHourly + compute * multiplier };
+}
+
+export const ampCatalog: AmpSizes["sizes"] = Array.from(ampSizes, ([name, spec]) => {
+  const { runningHourly, asleepHourly } = prices(spec.type, spec);
+  return { name, ...spec, runningHourly: runningHourly!, asleepHourly };
+}).sort((a, b) => a.runningHourly - b.runningHourly);
+
 export async function listAmp(key: string): Promise<AmpOrb[]> {
   const instances = await orbs(agent37(key, AbortSignal.timeout(30_000)));
   return instances.map(({ id, status, metadata, resources, type }) => {
     const size = metadata?.size ?? null;
     const spec = ampSizes.get(size ?? "");
-    const tier = type ?? spec?.type;
-    const multiplier = tier === "performance" ? 4 : tier === "vm" ? vmCompute : tier === "default" ? 1 : null;
     const row = { id, status, orb: metadata!.amp_orb!, size };
     if (!resources && !spec) return { ...row, resources: null, hourly: null };
     const { cpu, memory, disk } = resources ?? spec!;
-    const storage = disk * agent37Rates.diskGibHour;
-    const compute = cpu * agent37Rates.vcpuHour + memory * agent37Rates.gibHour;
-    const hourly = ["sleeping", "stopped", "waking"].includes(status) ? storage
-      : multiplier !== null && ["running", "starting", "restarting", "updating", "stopping"].includes(status) ? storage + compute * multiplier : null;
+    const { runningHourly, asleepHourly } = prices(type ?? spec?.type, { cpu, memory, disk });
+    const hourly = ["sleeping", "stopped", "waking"].includes(status) ? asleepHourly
+      : ["running", "starting", "restarting", "updating", "stopping"].includes(status) ? runningHourly : null;
     return { ...row, resources: { cpu, memory, disk }, hourly };
   });
 }
 
 /** One job per invocation, with a single deadline below Amp's five-minute limit. */
-export async function dispatchAmp(key: string, env: Record<string, string | undefined>) {
+export async function dispatchAmp(key: string, env: Record<string, string | undefined>, fallback: string) {
   const { ORB_ID: orb, ORB_OPERATION: op, ORB_TOKEN: token } = env;
   if (!orb || !/^amp-[a-z0-9-]{1,180}$/i.test(orb) || !["spawn", "pause", "delete"].includes(op ?? "")) {
     throw new Error("Expected a spawn, pause or delete job from Amp with a valid orb ID.");
   }
-  const size = env.ORB_TYPE || "small";
-  const spec = ampSizes.get(size);
   const request = agent37(key, AbortSignal.timeout(285_000));
   const matches = (await orbs(request)).filter((vm) => vm.metadata?.amp_orb === orb);
   if (matches.length > 1) throw new Error("More than one instance owns this orb. Check vmbridge amp list.");
   let vm = matches[0];
+  const size = env.ORB_TYPE || vm?.metadata?.size || fallback;
+  const spec = ampSizes.get(size);
   if (!vm) {
     if (op !== "spawn") return;
     if (!spec || !token || env.ORB_IMAGE !== image) throw new Error("Expected a known Amp size, spawn credential and the standard Amp image.");

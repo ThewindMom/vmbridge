@@ -15,7 +15,9 @@ This CLI integration does not start the dashboard or add orbs to the Capy or T3 
 3. Register a separate Amp provider using the Amp CLI. Do not reuse a token from a running provider.
    Amp reads its own saved token. No change to the default provider is required.
 4. Run `vmbridge amp sizes` and add the desired names under **Orb types** in that provider's settings.
-   Without a type, new orbs use `small`. Memory and disk are in GB. Check your account's
+   When the provider has no types, new orbs use the fallback saved in **Accounts → Amp**, initially `small`.
+   Compare hourly and monthly rates there before saving. Amp's configured types (including its default)
+   take precedence, and waking an existing instance keeps its original size. Memory and disk are in GB. Check your account's
    [memory limit and rates](https://www.agent37.com/docs/agents-api/billing) before picking a size.
 5. Run `vmbridge amp` and select that provider in a new thread. From a checkout use
    `bun apps/cli/src/index.ts amp` instead. Amp invokes `vmbridge amp dispatch` through a temporary script.

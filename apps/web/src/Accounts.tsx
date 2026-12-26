@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type ComponentProps } from "react";
 import { parseAsStringLiteral, useQueryState } from "nuqs";
 import { toast } from "sonner";
 import { HugeiconsIcon } from "@hugeicons/react";
-import { FlashIcon, GithubIcon, LinkSquare02Icon, Plug01Icon, Robot01Icon, ServerStack01Icon, Settings01Icon } from "@hugeicons/core-free-icons";
+import { GithubIcon, LinkSquare02Icon, Plug01Icon, Robot01Icon, ServerStack01Icon, Settings01Icon } from "@hugeicons/core-free-icons";
 import { type AgentAuthMethod, type AgentKind, agentKinds, type AgentProfile, boatOutcomes, type ClaudeLogin, type CodexLogin, type GitHubAccount, type KeySetup, type Overview, type ProviderField, type ProviderId, type ProviderInfo, type ProviderLimit, type ProviderListing, raisedLimitVcpus, releaseWarning, type SelectOption } from "@vmbridge/contracts";
 import {
   AlertDialog,
@@ -27,7 +27,7 @@ import { githubTokenRisks } from "@/lib/github-token";
 import { cn } from "@/lib/utils";
 import { interrupts } from "@/lib/vm-status";
 import { ago, api, elapsed, useTick } from "./api.ts";
-import { AgentLogo, CapyLogo, ProviderLogo } from "./brand.tsx";
+import { AgentLogo, AmpLogo, CapyLogo, ProviderLogo } from "./brand.tsx";
 import { Capy } from "./Capy.tsx";
 import { Amp } from "./Amp.tsx";
 import { CopyButton, CopyTextButton } from "./CopyButton.tsx";
@@ -78,7 +78,7 @@ export function Accounts({ overview }: { overview: Overview }) {
     { id: "agents", label: "Agent sign-in", icon: Robot01Icon, attention: !overview.setup.agents },
     { id: "mcp", label: "MCP servers", icon: ServerStack01Icon },
     ...(overview.capy ? [{ id: "capy" as const, label: "Capy", icon: <CapyLogo className="size-5 max-md:hidden" />, attention: overview.capy.state === "failed" }] : []),
-    ...(overview.amp ? [{ id: "amp" as const, label: "Amp", icon: FlashIcon, attention: overview.amp === "failed" }] : []),
+    ...(overview.amp ? [{ id: "amp" as const, label: "Amp", icon: <AmpLogo className="size-5 max-md:hidden" />, attention: overview.amp === "failed" }] : []),
   ];
   const [tab, setTab] = useQueryState("tab", parseAsStringLiteral(tabs.map((entry) => entry.id)).withDefault(overview.setup.provider ? "agents" : "provider"));
   return (

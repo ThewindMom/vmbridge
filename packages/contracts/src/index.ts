@@ -329,6 +329,11 @@ export interface AmpOrb {
 
 export type AmpState = "off" | "connecting" | "connected" | "failed";
 
+export interface AmpSizes {
+  fallback: string;
+  sizes: { name: string; type: "default" | "vm" | "performance"; cpu: number; memory: number; disk: number; runningHourly: number; asleepHourly: number }[];
+}
+
 /** A VM that Capy (https://capy.ai) runs a cloud thread in. */
 export interface CapySandbox {
   /** Capy's ID. */

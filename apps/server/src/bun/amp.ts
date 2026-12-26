@@ -5,20 +5,20 @@ import { join } from "node:path";
 import { ampSizes, dispatchAmp, listAmp } from "../amp.ts";
 import { Encryption } from "../encryption.ts";
 import { compiled, databasePath, dataDir } from "../local.ts";
-import { Secrets } from "../settings.ts";
+import { Secrets, Settings } from "../settings.ts";
 import { quote } from "../vm/runtime.ts";
 import { childEnv } from "./env.ts";
 import { localKey } from "./key.ts";
 import { BunSql } from "./sqlite.ts";
 
 /** Each dispatch reads the current key without starting the dashboard or migrating its database. */
-function agent37Key(dir: string) {
+function ampConfig(dir: string) {
   const db = new BunSql(new Database(databasePath(dir), { readonly: true }));
   try {
     const secrets = new Secrets(db, new Encryption(localKey(dir, false).key));
     const key = secrets.get("provider.agent37.apiKey");
     if (!key) throw new Error("Connect Agent37 in VM Bridge before starting the Amp provider.");
-    return key;
+    return { key, fallback: Settings.read(db, "ampFallbackSize") };
   } finally {
     db.close();
   }
@@ -27,10 +27,10 @@ function agent37Key(dir: string) {
 export async function ampCommand(command?: string) {
   const dir = dataDir();
   if (command === "sizes") return console.table(ampSizes);
-  if (command === "dispatch") return dispatchAmp(agent37Key(dir), process.env);
-  if (command === "list") return console.table(await listAmp(agent37Key(dir)));
-  if (command) throw new Error("Use vmbridge amp [sizes|list|dispatch].");
-  agent37Key(dir);
+  if (command && command !== "dispatch" && command !== "list") throw new Error("Use vmbridge amp [sizes|list|dispatch].");
+  const { key, fallback } = ampConfig(dir);
+  if (command === "dispatch") return dispatchAmp(key, process.env, fallback);
+  if (command === "list") return console.table(await listAmp(key));
   const child = launch(dir);
   const stop = () => child.kill("SIGTERM");
   process.on("SIGTERM", stop);
@@ -83,7 +83,7 @@ export class AmpConnector {
     if (pasted) this.secrets.set(secret, pasted);
     this.state = "connecting";
     try {
-      agent37Key(this.dir);
+      ampConfig(this.dir);
       const socket = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
       const address = `127.0.0.1:${socket.port}`;
       socket.stop();

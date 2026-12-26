@@ -37,7 +37,7 @@ import { testAddress } from "./connection-test.ts";
 import { connectedGitHubRepos, fetchGitHubAccount, fetchRepoFile, githubOwner, githubOwners, githubTokenFor, GitHubRejected, saveGitHubOwner, type PullRequests } from "./github.ts";
 import { type CapyControl, capyProviders, dockTokenSecret, isDockToken } from "./capy.ts";
 import type { AmpConnector } from "./bun/amp.ts";
-import { listAmp } from "./amp.ts";
+import { ampCatalog, ampSizes, listAmp } from "./amp.ts";
 import type { Clients } from "./auth/clients.ts";
 import { FolderNotListed, message, providerValues, type Fleet, type Notice } from "./fleet.ts";
 import type { Hub } from "./gateway/hub.ts";
@@ -420,6 +420,16 @@ export class Admin {
       const changed = await this.deps.network.change(id, input);
       if (changed && id === "cloudflare" && (input.token === null || input.token)) note(input.token ? "secret-changed" : "secret-removed", "Cloudflare Tunnel token");
       return changed ? json(changed) : json({ error: "Not found." }, 404);
+    }
+
+    if (path === "/amp/sizes" && this.deps.amp) {
+      if (method === "GET") return json({ fallback: settings.get("ampFallbackSize"), sizes: ampCatalog });
+      if (method === "PUT") {
+        const { fallback } = await body(request);
+        if (typeof fallback !== "string" || !ampSizes.has(fallback)) throw new BadRequest("Choose a supported Amp size.");
+        settings.set("ampFallbackSize", fallback);
+        return json({ fallback });
+      }
     }
 
     if (path === "/amp" && this.deps.amp) {

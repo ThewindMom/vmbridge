@@ -36,6 +36,7 @@ export interface SettingValues {
   pickVms: boolean;
   /** Where Capy's sandboxes run (see capy.ts). */
   capyProvider: ProviderId | null;
+  ampFallbackSize: string;
   /** Exact npm `t3` version for new VMs; null resolves the latest release when a VM is created. */
   t3Version: string | null;
   /** The GitHub account VM Bridge's token belongs to. The token itself is the `github.token` secret. */
@@ -136,6 +137,7 @@ const defaults: { [K in keyof SettingValues]: () => SettingValues[K] } = {
   providerIdleMinutes: () => ({}),
   pickVms: () => false,
   capyProvider: () => null,
+  ampFallbackSize: () => "small",
   t3Version: () => null,
   github: () => null,
   shellSequence: () => 0,
@@ -231,7 +233,12 @@ export class Settings {
   }
 
   get<K extends keyof SettingValues>(key: K): SettingValues[K] {
-    const row = this.db.one<{ value: string }>("SELECT value FROM settings WHERE key = ?", key);
+    return Settings.read(this.db, key);
+  }
+
+  /** CLI hooks open the database read-only and cannot run constructor migrations. */
+  static read<K extends keyof SettingValues>(db: Sql, key: K): SettingValues[K] {
+    const row = db.one<{ value: string }>("SELECT value FROM settings WHERE key = ?", key);
     return row ? (JSON.parse(row.value) as SettingValues[K]) : defaults[key]();
   }
 

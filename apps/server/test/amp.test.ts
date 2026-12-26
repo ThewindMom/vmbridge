@@ -52,24 +52,26 @@ test("Amp creates one pinned VM, sleeps it, wakes it with fresh credentials and 
     vm.status = pathname.endsWith("/sleep") ? "sleeping" : "running";
     return Response.json({ status: vm.status });
   }) as typeof fetch;
-  await dispatchAmp("fixture", spawn);
+  await dispatchAmp("fixture", spawn, "small");
   expect((await listAmp("fixture"))[0]?.hourly).toBeCloseTo(120 / 730, 8);
-  const job = (op: string) => dispatchAmp("fixture", { ORB_ID: orb, ORB_OPERATION: op });
+  const job = (op: string) => dispatchAmp("fixture", { ORB_ID: orb, ORB_OPERATION: op }, "small");
   await job("pause");
   await job("pause");
   expect(await listAmp("fixture")).toEqual([{ id: "mine", orb, status: "sleeping", size: "perf-8x32", resources: { cpu: 8, memory: 32, disk: 60 }, hourly: expect.closeTo(4.8 / 730, 8) }]);
-  await dispatchAmp("fixture", { ...spawn, ORB_TOKEN: "second-fake-credential", AMP_URL: "https://amp.example" });
+  await dispatchAmp("fixture", { ...spawn, ORB_TYPE: undefined, ORB_TOKEN: "second-fake-credential", AMP_URL: "https://amp.example" }, "medium");
   expect(commands[0]).toContain("amp orb bootstrap");
   expect(commands[1]).toContain("second-fake-credential");
   expect(commands[1]).toContain("https://amp.example");
   await job("delete");
   await job("delete");
   expect(changes).toEqual(["POST /v1/instances", "POST /v1/instances/mine/sleep", "POST /v1/instances/mine/start", "DELETE /v1/instances/mine"]);
+  await dispatchAmp("fixture", { ...spawn, ORB_TYPE: undefined }, "perf-8x32");
+  expect((await listAmp("fixture"))[0]?.size).toBe("perf-8x32");
 });
 
 test("Amp refuses an unknown size before provisioning and suppresses provider error bodies", async () => {
   globalThis.fetch = (async (_input) => Response.json({ data: [] })) as typeof fetch;
-  await expect(dispatchAmp("fixture", { ...spawn, ORB_TYPE: "perf-2x8" })).rejects.toThrow("known Amp size");
+  await expect(dispatchAmp("fixture", { ...spawn, ORB_TYPE: "perf-2x8" }, "small")).rejects.toThrow("known Amp size");
   globalThis.fetch = (async (_input) => Response.json({ error: spawn.ORB_TOKEN }, { status: 403 })) as typeof fetch;
-  await expect(dispatchAmp("fixture", spawn)).rejects.toThrow(/^Agent37 GET \/instances failed \(HTTP 403\)\.$/);
+  await expect(dispatchAmp("fixture", spawn, "small")).rejects.toThrow(/^Agent37 GET \/instances failed \(HTTP 403\)\.$/);
 });
