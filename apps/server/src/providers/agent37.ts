@@ -14,7 +14,7 @@ import { regionField, required, shape, type MachineInfo, type ProviderDefinition
 /** Per hour for a `default` instance. Agent37 publishes monthly rates and meters them per minute over 730 hours. */
 export const agent37Rates = { vcpuHour: 0.8 / 730, gibHour: 0.7 / 730, diskGibHour: 0.08 / 730 };
 /** What a `vm` instance costs for CPU and memory, as a multiple of a `default` one. Its disk costs the same. */
-const vmCompute = 2.5;
+export const vmCompute = 2.5;
 
 /** Disk for a VM that runs Docker, whose images fill the default 6 GB (Capy's takes 6.4). The SDK allows 12 at most for 2 vCPU. */
 const dockerDiskGb = ({ vcpus, diskGb = 0 }: VmShape) => Math.max(diskGb, vcpus === 2 ? 12 : 20);

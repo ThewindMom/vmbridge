@@ -20,6 +20,18 @@ This CLI integration does not start the dashboard or add orbs to the Capy or T3 
 5. Run `vmbridge amp` and select that provider in a new thread. From a checkout use
    `bun apps/cli/src/index.ts amp` instead. Amp invokes `vmbridge amp dispatch` through a temporary script.
 
+## Run from Accounts instead
+
+On the local server, **Accounts → Amp** can run the provider instead of the foreground command in step 5.
+Use a dedicated orb provider token, not an Amp API key. VM Bridge encrypts it with the other saved secrets
+and starts the connector on subsequent launches. The Amp CLI must be on the server's PATH. Do not run
+two connectors with the same token. Cloudflare Workers cannot run the CLI.
+
+**Connected** means the local CLI's `/readyz` endpoint reports a connection to Amp. It does not verify the
+template or guarantee that an orb will boot. **Refresh** lists VM Bridge's Amp orbs in Agent37, even when
+the connector is off. The rates are estimates at standard prices, before account discounts. This inventory
+is separate from VM Bridge's managed fleet and budget. Disconnecting forgets the token without deleting orbs.
+
 ## Lifecycle and costs
 
 Use `vmbridge amp list` to see the orbs this integration owns in the connected account. It does not adopt

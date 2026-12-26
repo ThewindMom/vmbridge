@@ -7,6 +7,7 @@ import type { ServerWebSocket, WebSocketHandler } from "bun";
 import { Admin } from "./admin.ts";
 import { CapySandboxes } from "./capy.ts";
 import { CapyConnector } from "./bun/capy-connector.ts";
+import { AmpConnector } from "./bun/amp.ts";
 import { recordAccess } from "./auth/access-log.ts";
 import { Clients } from "./auth/clients.ts";
 import { DashboardAuth } from "./auth/dashboard.ts";
@@ -273,7 +274,8 @@ async function serveBridge(options: StartOptions, publicUrl: string | null, dir:
   };
   const capySandboxes = new CapySandboxes(bridge.store.db, settings, secrets, fleet, traffic);
   const capy = new CapyConnector({ secrets, traffic, fleet, sandboxes: capySandboxes, dir });
-  const admin = new Admin({ ...bridge, version, startedAt: Date.now(), network, passwordSource: null, update, capy });
+  const amp = new AmpConnector(dir, secrets, () => fleet.emit("changed"));
+  const admin = new Admin({ ...bridge, version, startedAt: Date.now(), network, passwordSource: null, update, capy, amp });
   gateway.vms = vmRoutes({ ...bridge, overview: () => admin.overview() });
   if (process.platform === "darwin") {
     fleet.on("notice", (notice) => {
@@ -404,6 +406,7 @@ async function serveBridge(options: StartOptions, publicUrl: string | null, dir:
   tunnel = new CloudflareTunnel({ settings, secrets, traffic, dir, listen: (tunnelPort) => listen("127.0.0.1", tunnelPort, true) });
   void tunnel.apply();
   void capySandboxes.clearUnfinished().then(() => (stopping ? undefined : capy.apply()));
+  amp.start();
 
   // Installed local skills and instructions files follow edits on this machine. Reading a few small files is cheaper than watching them reliably.
   skills.instructions.refresh();
@@ -474,7 +477,7 @@ async function serveBridge(options: StartOptions, publicUrl: string | null, dir:
       gateway.close(restarting);
       peers?.close();
       await commands.ended();
-      await Promise.all([tunnel.stop(), capy.stop(), listeners.stop(), dashboard.stop(), bridge.mcpTunnels.close()]);
+      await Promise.all([tunnel.stop(), capy.stop(), amp.stop(), listeners.stop(), dashboard.stop(), bridge.mcpTunnels.close()]);
       // Some providers have no idle timeout of their own: a VM left awake here would run until VM Bridge starts again.
       // On a restart that is moments away, and the next one's idle sweep puts them to sleep as usual.
       if (!restarting) await Promise.all([hub.sleepIdle(15_000), moves.stop(15_000)]);

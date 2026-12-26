@@ -53,10 +53,11 @@ test("Amp creates one pinned VM, sleeps it, wakes it with fresh credentials and 
     return Response.json({ status: vm.status });
   }) as typeof fetch;
   await dispatchAmp("fixture", spawn);
+  expect((await listAmp("fixture"))[0]?.hourly).toBeCloseTo(120 / 730, 8);
   const job = (op: string) => dispatchAmp("fixture", { ORB_ID: orb, ORB_OPERATION: op });
   await job("pause");
   await job("pause");
-  expect(await listAmp("fixture")).toEqual([{ id: "mine", orb, status: "sleeping", size: "perf-8x32" }]);
+  expect(await listAmp("fixture")).toEqual([{ id: "mine", orb, status: "sleeping", size: "perf-8x32", resources: { cpu: 8, memory: 32, disk: 60 }, hourly: expect.closeTo(4.8 / 730, 8) }]);
   await dispatchAmp("fixture", { ...spawn, ORB_TOKEN: "second-fake-credential", AMP_URL: "https://amp.example" });
   expect(commands[0]).toContain("amp orb bootstrap");
   expect(commands[1]).toContain("second-fake-credential");

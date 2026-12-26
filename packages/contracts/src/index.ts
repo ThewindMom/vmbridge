@@ -318,6 +318,17 @@ export interface CloudflareInfo {
   port: number | null;
 }
 
+export interface AmpOrb {
+  id: string;
+  orb: string;
+  status: string;
+  size: string | null;
+  resources: { cpu: number; memory: number; disk: number } | null;
+  hourly: number | null;
+}
+
+export type AmpState = "off" | "connecting" | "connected" | "failed";
+
 /** A VM that Capy (https://capy.ai) runs a cloud thread in. */
 export interface CapySandbox {
   /** Capy's ID. */
@@ -1038,6 +1049,7 @@ export interface Overview {
   notifications: NotificationAddress | null;
   /** Null where VM Bridge cannot run Capy's connector, on Cloudflare Workers. */
   capy: CapyInfo | null;
+  amp?: AmpState;
 }
 
 export const notificationKinds = ["ntfy", "slack", "webhook"] as const;

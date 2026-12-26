@@ -1,4 +1,5 @@
 import { Database } from "bun:sqlite";
+import type { AmpState } from "@vmbridge/contracts";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { ampSizes, dispatchAmp, listAmp } from "../amp.ts";
@@ -30,6 +31,19 @@ export async function ampCommand(command?: string) {
   if (command === "list") return console.table(await listAmp(agent37Key(dir)));
   if (command) throw new Error("Use vmbridge amp [sizes|list|dispatch].");
   agent37Key(dir);
+  const child = launch(dir);
+  const stop = () => child.kill("SIGTERM");
+  process.on("SIGTERM", stop);
+  process.on("SIGINT", stop);
+  try {
+    if (await child.exited) throw new Error("Amp orb provider stopped with an error.");
+  } finally {
+    process.off("SIGTERM", stop);
+    process.off("SIGINT", stop);
+  }
+}
+
+function launch(dir: string, dashboard?: { token: string; address: string }) {
   // Amp runs an executable without arguments. Only the path to the CLI goes in the script.
   const folder = mkdtempSync(join(dir, "amp-"));
   try {
@@ -40,17 +54,77 @@ export async function ampCommand(command?: string) {
     for (const name of ["VMBRIDGE_ENCRYPTION_KEY", "AMP_ORB_PROVIDER_TOKEN", "AMP_URL"]) {
       if (process.env[name]) env[name] = process.env[name]!;
     }
-    const child = Bun.spawn(["amp", "orb", "provider", hook], { env, stdin: "ignore", stdout: "inherit", stderr: "inherit" });
-    const stop = () => child.kill("SIGTERM");
-    process.on("SIGTERM", stop);
-    process.on("SIGINT", stop);
-    try {
-      if (await child.exited) throw new Error("Amp orb provider stopped with an error.");
-    } finally {
-      process.off("SIGTERM", stop);
-      process.off("SIGINT", stop);
+    const args = ["amp", "orb", "provider", hook];
+    if (dashboard) {
+      env.AMP_ORB_PROVIDER_TOKEN = dashboard.token;
+      args.push("--health-address", dashboard.address);
     }
-  } finally {
+    const output = dashboard ? "ignore" : "inherit";
+    const child = Bun.spawn(args, { env, stdin: "ignore", stdout: output, stderr: output });
+    void child.exited.then(() => rmSync(folder, { recursive: true, force: true }));
+    return child;
+  } catch (error) {
     rmSync(folder, { recursive: true, force: true });
+    throw error;
+  }
+}
+
+const secret = "amp.providerToken";
+
+export class AmpConnector {
+  state: AmpState = "off";
+  private child?: ReturnType<typeof launch>;
+
+  constructor(private dir: string, private secrets: Secrets, private changed: () => void) {}
+
+  start(pasted?: string) {
+    const token = pasted ?? this.secrets.get(secret);
+    if (!token || this.child) return;
+    if (pasted) this.secrets.set(secret, pasted);
+    this.state = "connecting";
+    try {
+      agent37Key(this.dir);
+      const socket = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+      const address = `127.0.0.1:${socket.port}`;
+      socket.stop();
+      const child = this.child = launch(this.dir, { token, address });
+      const started = Date.now();
+      const check = async () => {
+        const ready = await fetch(`http://${address}/readyz`, { redirect: "error", signal: AbortSignal.timeout(1500) })
+          .then((response) => { void response.body?.cancel(); return response.status === 200; }, () => false);
+        if (this.child !== child) return;
+        const state = ready ? "connected" : Date.now() - started < 30_000 ? "connecting" : "failed";
+        if (state !== this.state) {
+          this.state = state;
+          this.changed();
+        }
+      };
+      const timer = setInterval(check, 5000);
+      void child.exited.then(() => {
+        clearInterval(timer);
+        this.child = undefined;
+        this.state = this.secrets.has(secret) ? "failed" : "off";
+        this.changed();
+      });
+    } catch {
+      this.state = "failed";
+    }
+    this.changed();
+  }
+
+  async disconnect() {
+    this.secrets.set(secret, null);
+    await this.stop();
+    if (!this.child) this.state = "off";
+    this.changed();
+  }
+
+  async stop() {
+    const child = this.child;
+    if (!child) return;
+    child.kill("SIGTERM");
+    const timeout = setTimeout(() => child.kill("SIGKILL"), 5000);
+    await child.exited;
+    clearTimeout(timeout);
   }
 }

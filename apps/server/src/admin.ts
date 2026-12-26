@@ -36,6 +36,8 @@ import { InvalidPassword, isLoopback, publicMinLength, TooManyAttempts, type Das
 import { testAddress } from "./connection-test.ts";
 import { connectedGitHubRepos, fetchGitHubAccount, fetchRepoFile, githubOwner, githubOwners, githubTokenFor, GitHubRejected, saveGitHubOwner, type PullRequests } from "./github.ts";
 import { type CapyControl, capyProviders, dockTokenSecret, isDockToken } from "./capy.ts";
+import type { AmpConnector } from "./bun/amp.ts";
+import { listAmp } from "./amp.ts";
 import type { Clients } from "./auth/clients.ts";
 import { FolderNotListed, message, providerValues, type Fleet, type Notice } from "./fleet.ts";
 import type { Hub } from "./gateway/hub.ts";
@@ -125,6 +127,7 @@ export interface AdminDeps {
   ports: VmPorts;
   /** Null where Capy's connector cannot run. */
   capy: CapyControl | null;
+  amp?: AmpConnector;
 }
 
 export class BadRequest extends Error {}
@@ -419,6 +422,26 @@ export class Admin {
       return changed ? json(changed) : json({ error: "Not found." }, 404);
     }
 
+    if (path === "/amp" && this.deps.amp) {
+      const { amp } = this.deps;
+      if (method === "DELETE") {
+        await amp.disconnect();
+        note("secret-removed", "Amp provider token");
+        return json({ ok: true });
+      }
+      const key = secrets.get("provider.agent37.apiKey");
+      if (!key || !settings.get("providers").includes("agent37")) throw new BadRequest("Connect Agent37 in Providers first.");
+      if (method === "GET") return json(await listAmp(key));
+      if (method === "POST") {
+        const token = text((await body(request)).token, "The provider token").trim();
+        if (!/^aop_live_\S+$/.test(token)) throw new BadRequest("Enter the whole Amp orb provider token, starting with aop_live_.");
+        if (amp.state !== "off") throw new BadRequest("Disconnect Amp before changing the token.");
+        amp.start(token);
+        note("secret-changed", "Amp provider token");
+        return json({ ok: true });
+      }
+    }
+
     if (path === "/capy" && this.deps.capy) {
       const { capy } = this.deps;
       if (method === "POST") {
@@ -461,6 +484,9 @@ export class Admin {
           const value = (values as Record<string, unknown>)[field.key];
           if (value === undefined) continue;
           if (value !== null && typeof value !== "string") throw new BadRequest(`${field.label} must be text.`);
+          if (id === "agent37" && field.key === "apiKey" && value === null && this.deps.amp && this.deps.amp.state !== "off") {
+            throw new BadRequest("Disconnect Amp before clearing the Agent37 key.");
+          }
           if (id === "instabox" && field.key === "template" && value?.trim() && !field.options?.some((option) => option.value === value.trim())) {
             throw new BadRequest("Pick one of Instabox's templates.");
           }
@@ -552,6 +578,7 @@ export class Admin {
       }
       // VMs already on the provider keep running. Only new VMs stop going there.
       if (!action && method === "DELETE") {
+        if (id === "agent37" && this.deps.amp && this.deps.amp.state !== "off") throw new BadRequest("Disconnect Amp before removing Agent37.");
         const remaining = settings.get("providers").filter((entry) => entry !== id);
         settings.set("providers", remaining);
         // Its base snapshots are billed until deleted, so a failure stays on the provider in Accounts.
@@ -1425,6 +1452,7 @@ export class Admin {
       budget: this.deps.budget.status(),
       notifications: this.deps.notifications.address(),
       capy: this.capyInfo(),
+      amp: this.deps.amp?.state,
     };
   }
 

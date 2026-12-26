@@ -1,3 +1,5 @@
+import type { AmpOrb } from "@vmbridge/contracts";
+import { agent37Rates, vmCompute } from "./providers/agent37.ts";
 import { quote } from "./vm/runtime.ts";
 
 // The SDK's create validates only the four default shapes and cannot set mount_path.
@@ -20,6 +22,8 @@ const owner = "vmbridge-amp";
 interface Instance {
   id: string;
   status: string;
+  type?: string;
+  resources?: AmpOrb["resources"];
   metadata?: { controller?: string; amp_orb?: string; size?: string };
 }
 
@@ -55,9 +59,22 @@ async function orbs(request: ReturnType<typeof agent37>) {
   return data.filter((vm) => vm.metadata?.controller === owner && vm.metadata.amp_orb);
 }
 
-export async function listAmp(key: string) {
+export async function listAmp(key: string): Promise<AmpOrb[]> {
   const instances = await orbs(agent37(key, AbortSignal.timeout(30_000)));
-  return instances.map(({ id, status, metadata }) => ({ id, status, orb: metadata?.amp_orb, size: metadata?.size }));
+  return instances.map(({ id, status, metadata, resources, type }) => {
+    const size = metadata?.size ?? null;
+    const spec = ampSizes.get(size ?? "");
+    const tier = type ?? spec?.type;
+    const multiplier = tier === "performance" ? 4 : tier === "vm" ? vmCompute : tier === "default" ? 1 : null;
+    const row = { id, status, orb: metadata!.amp_orb!, size };
+    if (!resources && !spec) return { ...row, resources: null, hourly: null };
+    const { cpu, memory, disk } = resources ?? spec!;
+    const storage = disk * agent37Rates.diskGibHour;
+    const compute = cpu * agent37Rates.vcpuHour + memory * agent37Rates.gibHour;
+    const hourly = ["sleeping", "stopped", "waking"].includes(status) ? storage
+      : multiplier !== null && ["running", "starting", "restarting", "updating", "stopping"].includes(status) ? storage + compute * multiplier : null;
+    return { ...row, resources: { cpu, memory, disk }, hourly };
+  });
 }
 
 /** One job per invocation, with a single deadline below Amp's five-minute limit. */
