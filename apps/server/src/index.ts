@@ -54,6 +54,7 @@ import type { Viewer } from "./gateway/relay.ts";
 type Socket = SocketData | { viewer: Viewer };
 
 export * from "./local.ts";
+export { ampCommand } from "./bun/amp.ts";
 export { copyPath, noRoomForCopy, restoreCopy } from "./bun/backups.ts";
 export { inspectDatabase, openDatabase } from "./bun/sqlite.ts";
 export { EncryptionKeyError } from "./encryption.ts";

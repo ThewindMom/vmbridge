@@ -223,6 +223,7 @@ scheduled OpenCode automations when the budget allows. Active event triggers kee
 - [Docs](https://vmbridge.ordinity.com/docs): shared VMs, sleep, skills, addresses, encryption and
   more
 - [docs/PROVIDERS.md](docs/PROVIDERS.md): sizes and notes for each provider
+- [docs/amp.md](docs/amp.md): running an experimental Amp orb provider on Agent37
 - [docs/capy.md](docs/capy.md): running Capy threads on your provider
 - [docs/cloudflare.md](docs/cloudflare.md): running on Cloudflare Workers
 - [docs/railway.md](docs/railway.md): running on Railway
