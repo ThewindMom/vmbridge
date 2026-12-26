@@ -440,7 +440,7 @@ export class Admin {
         return json({ ok: true });
       }
       const key = secrets.get("provider.agent37.apiKey");
-      if (!key || !settings.get("providers").includes("agent37")) throw new BadRequest("Connect Agent37 in Providers first.");
+      if (!key) throw new BadRequest("Save an Agent37 key in Providers first.");
       if (method === "GET") return json(await listAmp(key));
       if (method === "POST") {
         const token = text((await body(request)).token, "The provider token").trim();
@@ -1462,7 +1462,7 @@ export class Admin {
       budget: this.deps.budget.status(),
       notifications: this.deps.notifications.address(),
       capy: this.capyInfo(),
-      amp: this.deps.amp?.state,
+      amp: this.deps.amp && { state: this.deps.amp.state, hasKey: secrets.has("provider.agent37.apiKey") },
     };
   }
 

@@ -1054,7 +1054,7 @@ export interface Overview {
   notifications: NotificationAddress | null;
   /** Null where VM Bridge cannot run Capy's connector, on Cloudflare Workers. */
   capy: CapyInfo | null;
-  amp?: AmpState;
+  amp?: { state: AmpState; hasKey: boolean };
 }
 
 export const notificationKinds = ["ntfy", "slack", "webhook"] as const;

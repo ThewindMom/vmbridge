@@ -78,7 +78,7 @@ export function Accounts({ overview }: { overview: Overview }) {
     { id: "agents", label: "Agent sign-in", icon: Robot01Icon, attention: !overview.setup.agents },
     { id: "mcp", label: "MCP servers", icon: ServerStack01Icon },
     ...(overview.capy ? [{ id: "capy" as const, label: "Capy", icon: <CapyLogo className="size-5 max-md:hidden" />, attention: overview.capy.state === "failed" }] : []),
-    ...(overview.amp ? [{ id: "amp" as const, label: "Amp", icon: <AmpLogo className="size-5 max-md:hidden" />, attention: overview.amp === "failed" }] : []),
+    ...(overview.amp ? [{ id: "amp" as const, label: "Amp", icon: <AmpLogo className="size-5 max-md:hidden" />, attention: overview.amp.state === "failed" }] : []),
   ];
   const [tab, setTab] = useQueryState("tab", parseAsStringLiteral(tabs.map((entry) => entry.id)).withDefault(overview.setup.provider ? "agents" : "provider"));
   return (
@@ -93,7 +93,7 @@ export function Accounts({ overview }: { overview: Overview }) {
       {tab === "agents" && <Agents profiles={overview.agents} />}
       {tab === "mcp" && <McpServers overview={overview} />}
       {tab === "capy" && overview.capy && <Capy capy={overview.capy} />}
-      {tab === "amp" && overview.amp && <Amp state={overview.amp} added={overview.providers.some((p) => p.id === "agent37")} onProviders={() => void setTab("provider")} />}
+      {tab === "amp" && overview.amp && <Amp state={overview.amp.state} added={overview.amp.hasKey} onProviders={() => void setTab("provider")} />}
     </Page>
   );
 }
