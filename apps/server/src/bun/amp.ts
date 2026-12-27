@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import type { AmpState } from "@vmbridge/contracts";
+import type { AmpModelUsage, AmpState } from "@vmbridge/contracts";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { ampSizes, dispatchAmp, listAmp, reconcileAmp, recoveryCopy, removeCopy } from "../amp.ts";
@@ -84,11 +84,52 @@ function launch(dir: string, dashboard?: { token: string; address: string }) {
 
 const secret = "amp.providerToken";
 
+// The REST endpoint is lifetime-only. The signed-in CLI supports an exclusive date range.
+export function parseAmpUsage(text: string): AmpModelUsage {
+  const summary = text.split("\n## Models\n");
+  const number = (label: string) => {
+    const value = new RegExp(`^${label}: \\$?([\\d,.]+)`, "m").exec(summary[0]!)?.[1];
+    if (!value || !Number.isFinite(Number(value.replaceAll(",", "")))) throw new Error("Unknown Amp usage format.");
+    return Number(value.replaceAll(",", ""));
+  };
+  const price = /estimated token list price of \$([\d,]+(?:\.\d+)?)/.exec(summary[0]!)?.[1];
+  const models = [...(summary[1]?.split("\n## ")[0] ?? "").matchAll(/^\| ([^|\n]+) \| [\d,]+ \|/gm)].map((m) => m[1]!);
+  return {
+    requests: number("Requests"),
+    input: number("Input tokens"),
+    output: number("Output tokens"),
+    credits: number("Cost"),
+    listPrice: price ? Number(price.replaceAll(",", "")) : null,
+    models,
+  };
+}
+
 export class AmpConnector {
   state: AmpState = "off";
   private child?: ReturnType<typeof launch>;
 
-  constructor(private dir: string, private secrets: Secrets, private changed: () => void) {}
+  constructor(
+    private dir: string,
+    private secrets: Secrets,
+    private changed: () => void,
+  ) {}
+
+  private readingUsage = false;
+  async modelUsage(thread: string, from: number, to: number) {
+    if (this.readingUsage) throw new Error("Amp usage is busy.");
+    this.readingUsage = true;
+    try {
+      const child = Bun.spawn(
+        ["amp", "threads", "usage", thread, "--details", "--start", new Date(from).toISOString(), "--end", new Date(to).toISOString()],
+        { cwd: this.dir, env: childEnv(), stdin: "ignore", stderr: "ignore", stdout: "pipe", timeout: 20000 },
+      );
+      const text = await new Response(child.stdout).text();
+      if (await child.exited) throw new Error("Amp usage unavailable.");
+      return parseAmpUsage(text);
+    } finally {
+      this.readingUsage = false;
+    }
+  }
 
   async lifecycle(snapshots: boolean, action?: { id: string } | { name: string }) {
     const db = new AmpJournal(this.dir);
@@ -96,7 +137,9 @@ export class AmpConnector {
       if (action && "id" in action) await recoveryCopy(ampConfig(this.dir).key, db, action.id);
       else if (action) await removeCopy(ampConfig(this.dir).key, db, action.name);
       return db.report(snapshots);
-    } finally { db.close(); }
+    } finally {
+      db.close();
+    }
   }
 
   start(pasted?: string) {
@@ -109,11 +152,16 @@ export class AmpConnector {
       const socket = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
       const address = `127.0.0.1:${socket.port}`;
       socket.stop();
-      const child = this.child = launch(this.dir, { token, address });
+      const child = (this.child = launch(this.dir, { token, address }));
       const started = Date.now();
       const check = async () => {
-        const ready = await fetch(`http://${address}/readyz`, { redirect: "error", signal: AbortSignal.timeout(1500) })
-          .then((response) => { void response.body?.cancel(); return response.status === 200; }, () => false);
+        const ready = await fetch(`http://${address}/readyz`, { redirect: "error", signal: AbortSignal.timeout(1500) }).then(
+          (response) => {
+            void response.body?.cancel();
+            return response.status === 200;
+          },
+          () => false,
+        );
         if (this.child !== child) return;
         const state = ready ? "connected" : Date.now() - started < 30_000 ? "connecting" : "failed";
         if (state !== this.state) {

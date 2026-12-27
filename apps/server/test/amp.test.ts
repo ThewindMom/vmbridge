@@ -2,8 +2,14 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { dispatchAmp, listAmp, reconcileAmp, removeCopy } from "../src/amp.ts";
+import { ampCharges, dispatchAmp, listAmp, reconcileAmp, removeCopy } from "../src/amp.ts";
 import { AmpJournal } from "../src/bun/amp-journal.ts";
+import { parseAmpUsage } from "../src/bun/amp.ts";
+import { analyticsReport } from "../src/analytics.ts";
+import { openDatabase } from "../src/bun/sqlite.ts";
+import { Store } from "../src/store.ts";
+import { Usage } from "../src/usage.ts";
+import { testEncryption } from "./key.ts";
 
 const realFetch = globalThis.fetch;
 let dir: string;
@@ -19,6 +25,65 @@ afterEach(() => {
 });
 
 const orb = "amp-123-test";
+test("Amp usage survives deletion, clips across midnight and keeps model requests out of turns", async () => {
+  const hour = 3600000;
+  const thread = "amp-12345678-1234-4321-abcd-123456789abc";
+  const rates = { runningHourly: 0.8, asleepHourly: 0.1 };
+  db.observe(thread, "a", "awake", 22 * hour, "medium", rates);
+  db.observe(thread, "a", "asleep", 23.5 * hour, "medium", rates);
+  db.observe(thread, "a", "asleep", 24 * hour, "medium", rates);
+  db.observe(thread, "a", "awake", 25 * hour, "medium", rates);
+  db.observe(thread, "a", "deleted", 26 * hour);
+  db.close();
+  db = new AmpJournal(dir);
+  const main = openDatabase(":memory:");
+  const store = new Store(main, testEncryption);
+  const usage = new Usage(store, () => []);
+  usage.amp = db;
+  const report = analyticsReport(store, usage, 23 * hour, 27 * hour, "UTC", () => "", 28 * hour);
+  expect(report.threads).toBe(1);
+  expect(report.ampVms?.[0]).toMatchObject({ deleted: true, awakeMs: 1.5 * hour, asleepMs: 1.5 * hour });
+  expect(report.days.map((d) => [d.turns, d.sleeps, d.wakes, d.deleted])).toEqual([
+    [0, 1, 0, 0],
+    [0, 0, 1, 1],
+  ]);
+  expect(report.days[0]?.providers[0]?.estimate.amount).toBeCloseTo(0.45, 8);
+  expect(report.total.amount).toBeCloseTo(1.35, 8);
+  globalThis.fetch = (async (_input) =>
+    Response.json({
+      instances: [
+        { id: "a", compute_micros: 500, awake_minutes: 3 },
+        { id: "unrelated", compute_micros: 500000 },
+      ],
+    })) as typeof fetch;
+  expect((await ampCharges("fixture", db, 23 * hour, 27 * hour)).instances).toEqual([{ id: "a", amount: 0.0005, minutes: 3 }]);
+  main.close();
+});
+
+test("Amp storage costs remain after a snapshot is removed", () => {
+  const main = openDatabase(":memory:");
+  const usage = new Usage(new Store(main, testEncryption), () => []);
+  usage.amp = db;
+  db.exec(`INSERT INTO copies VALUES('copy','project','orb','vm',NULL,'requested',NULL,NULL);
+    UPDATE copies SET snapshot='snap',bytes=2147483648,status='ready';
+    UPDATE storage SET at=0;
+    DELETE FROM copies`);
+  const report = usage.report(0, 3600000, 7200000);
+  expect(report.snapshots[0]).toMatchObject({ kind: "project", count: 1, heldMs: 3600000 });
+  expect(report.total.amount).toBeCloseTo(0.16 / 730, 9);
+  expect(usage.report(Date.now()+1000, Date.now()+2000, Date.now()+3000).snapshots).toHaveLength(0);
+  main.close();
+});
+
+test("Amp credits and external list price are distinct", () => {
+  expect(
+    parseAmpUsage(
+      "Cost: $0.02\nInput tokens: 1,234 (100 cache reads)\nOutput tokens: 21\nRequests: 4\nAn estimated token list price of $0.15.\n## Models\n| Example | 4 | 1,234 | 21 | $0.02 |",
+    ),
+  ).toEqual({ input: 1234, output: 21, requests: 4, credits: 0.02, listPrice: 0.15, models: ["Example"] });
+  expect(() => parseAmpUsage("Sign in")).toThrow();
+});
+
 const spawn = {
   ORB_ID: orb,
   ORB_OPERATION: "spawn",

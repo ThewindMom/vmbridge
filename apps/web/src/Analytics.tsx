@@ -10,6 +10,7 @@ import { AgentLogo, ProviderLogo } from "./brand.tsx";
 import { Bars, days, hours, money, nameFromId, rangeStart, Rows, Tile, type Range } from "./Costs.tsx";
 import { usePresence } from "./motion.tsx";
 import { Section } from "./Page.tsx";
+import { AmpUsage } from "./AmpUsage.tsx";
 
 /** One fixed color per provider, so a provider keeps its color in every chart and range. */
 const providerColors = {
@@ -59,7 +60,7 @@ export function Analytics({ overview, range }: { overview: Overview; range: Rang
   return (
     <>
       {error && <FieldError>{error}</FieldError>}
-      {report && <Report report={report} label={label} />}
+      {report && <Report key={range} report={report} label={label} />}
     </>
   );
 }
@@ -82,8 +83,10 @@ function Report({ report, label }: { report: AnalyticsReport; label: (id: PastPr
         <Tile label="VMs created">{sum((day) => day.created)}</Tile>
         <Tile label="Wakes">{sum((day) => day.wakes)}</Tile>
         <Tile label="Threads">{report.threads}</Tile>
-        <Tile label="Turns">{turns}</Tile>
+        <Tile label={report.ampVms?.length ? "T3 turns" : "Turns"}>{turns}</Tile>
       </div>
+
+      {!!report.ampVms?.length && <AmpUsage vms={report.ampVms} from={report.from} to={report.to} />}
 
       <Section title="Awake time">
         {used.length ? (
@@ -112,7 +115,7 @@ function Report({ report, label }: { report: AnalyticsReport; label: (id: PastPr
         </Section>
       )}
 
-      <Section title="Threads and turns">
+      <Section title={report.ampVms?.length ? "Threads and T3 turns" : "Threads and turns"}>
         {turns ? (
           <DayChart
             days={report.days}
@@ -121,7 +124,7 @@ function Report({ report, label }: { report: AnalyticsReport; label: (id: PastPr
             detail={(day) => (day.threads === 1 ? "1 thread" : `${day.threads} threads`)}
           />
         ) : (
-          <Nothing>Turns per day show here once an agent works in a thread.</Nothing>
+          <Nothing>{report.ampVms?.length ? "Threads include awake Amp orbs. Amp reports model requests separately, not T3 turns." : "Turns per day show here once an agent works in a thread."}</Nothing>
         )}
       </Section>
 
@@ -214,7 +217,7 @@ function Report({ report, label }: { report: AnalyticsReport; label: (id: PastPr
                     <ProviderLogo id={snapshot.provider} className="size-5" />
                     <span className="truncate">{label(snapshot.provider)}</span>
                   </span>,
-                  snapshot.kind === "base" ? "Base" : "Sleep",
+                  snapshot.kind === "base" ? "Base" : snapshot.kind === "checkpoint" ? "Sleep" : `Amp ${snapshot.kind}`,
                   String(snapshot.count),
                   days(snapshot.heldMs),
                 ],

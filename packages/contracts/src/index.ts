@@ -1123,6 +1123,8 @@ export interface Estimate {
 }
 
 export interface VmUsage {
+  ampThread?: string;
+  ampState?: "awake" | "asleep" | null;
   vmId: string;
   name: string;
   provider: PastProviderId;
@@ -1178,7 +1180,8 @@ export interface HoursElsewhere {
 /** Base snapshots or sleep checkpoints kept on one provider. */
 export interface SnapshotUsage {
   provider: PastProviderId;
-  kind: "base" | "checkpoint";
+  kind: "base" | "checkpoint" | "project" | "recovery";
+  estimate?: Estimate;
   count: number;
   /** Total time they were kept. */
   heldMs: number;
@@ -1267,8 +1270,25 @@ export interface AgentActivity {
   turns: number;
 }
 
+export interface AmpModelUsage {
+  requests: number;
+  input: number;
+  output: number;
+  credits: number;
+  listPrice: number | null;
+  models: string[];
+}
+
+export interface AmpCharges {
+  from: string;
+  to: string;
+  instances: { id: string; amount: number; minutes: number }[];
+  snapshots: number;
+}
+
 /** Everything VM Bridge recorded between `from` and `to`, by day where it helps. */
 export interface AnalyticsReport {
+  ampVms?: VmUsage[];
   from: number;
   to: number;
   days: AnalyticsDay[];

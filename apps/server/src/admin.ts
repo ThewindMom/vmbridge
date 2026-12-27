@@ -37,7 +37,7 @@ import { testAddress } from "./connection-test.ts";
 import { connectedGitHubRepos, fetchGitHubAccount, fetchRepoFile, githubOwner, githubOwners, githubTokenFor, GitHubRejected, saveGitHubOwner, type PullRequests } from "./github.ts";
 import { type CapyControl, capyProviders, dockTokenSecret, isDockToken } from "./capy.ts";
 import type { AmpConnector } from "./bun/amp.ts";
-import { ampCatalog, ampSizes, listAmp } from "./amp.ts";
+import { ampCatalog, ampCharges, ampSizes, listAmp } from "./amp.ts";
 import type { Clients } from "./auth/clients.ts";
 import { FolderNotListed, message, providerValues, type Fleet, type Notice } from "./fleet.ts";
 import type { Hub } from "./gateway/hub.ts";
@@ -337,6 +337,27 @@ export class Admin {
       return this.events(request, notifies);
     }
     if (path === "/traffic" && method === "GET") return json(this.deps.traffic.recent);
+    if (path === "/amp/usage" && method === "GET" && this.deps.amp && this.deps.usage.amp) {
+      const { from, to } = timeRange(request);
+      if (from < 0 || to > Date.now() + 60000 || to - from > 32 * 86400000) throw new BadRequest("Choose up to 32 days.");
+      const db = this.deps.usage.amp;
+      const thread = new URL(request.url).searchParams.get("thread");
+      if (thread !== null) {
+        if (!db.intervals(from, to, Date.now()).some((row) => row.amp?.threadId === thread)) throw new BadRequest("Unknown Amp thread for this period.");
+        try {
+          return json(await this.deps.amp.modelUsage(thread, from, to));
+        } catch {
+          throw new BadRequest("Amp usage unavailable. Check CLI sign-in and thread access, then try again.");
+        }
+      }
+      const key = secrets.get("provider.agent37.apiKey");
+      if (!key) throw new BadRequest("Connect Agent37 to see settled charges.");
+      try {
+        return json(await ampCharges(key, db, from, to));
+      } catch {
+        throw new BadRequest("Agent37 charges are unavailable right now.");
+      }
+    }
     if (path === "/usage" && method === "GET") {
       const { from, to } = timeRange(request);
       const report = this.deps.usage.report(from, to);

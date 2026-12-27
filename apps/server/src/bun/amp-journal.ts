@@ -2,6 +2,13 @@ import { Database } from "bun:sqlite";
 import type { AmpLifecycle } from "@vmbridge/contracts";
 import { join } from "node:path";
 import { BunSql } from "./sqlite.ts";
+import type { VmInterval } from "../usage.ts";
+import type { VmEvent } from "../store.ts";
+
+function ampThread(orb: string) {
+  const uuid = /^amp-([\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12})(?:-tools)?$/i.exec(orb)?.[1];
+  return uuid ? `T-${uuid}` : undefined;
+}
 
 // Dispatch processes share this journal with the controller, not the dashboard's settings database.
 export class AmpJournal extends BunSql {
@@ -13,6 +20,101 @@ export class AmpJournal extends BunSql {
       CREATE TABLE IF NOT EXISTS events(at INTEGER, orb TEXT, id TEXT, action TEXT);
       CREATE TABLE IF NOT EXISTS copies(name TEXT PRIMARY KEY, kind TEXT, orb TEXT, source TEXT, cache TEXT, status TEXT, bytes INTEGER, snapshot TEXT);
       CREATE TABLE IF NOT EXISTS scan(singleton INTEGER PRIMARY KEY, checked INTEGER, failed INTEGER, review TEXT);`);
+    this.exec(`CREATE TABLE IF NOT EXISTS meter(id TEXT, orb TEXT, at INTEGER, state TEXT, kind TEXT, ended INTEGER, size TEXT, hourly REAL);
+      CREATE UNIQUE INDEX IF NOT EXISTS meter_open ON meter(id) WHERE ended IS NULL;
+      CREATE TABLE IF NOT EXISTS storage(name TEXT PRIMARY KEY, kind TEXT, snapshot TEXT, bytes INTEGER, at INTEGER, ended INTEGER);
+      CREATE TRIGGER IF NOT EXISTS storage_update AFTER UPDATE ON copies WHEN NEW.snapshot IS NOT NULL BEGIN
+        INSERT INTO storage VALUES(NEW.name,NEW.kind,NEW.snapshot,NEW.bytes,CAST(unixepoch('subsec')*1000 AS INTEGER),NULL)
+          ON CONFLICT(name) DO UPDATE SET bytes=coalesce(excluded.bytes,storage.bytes);
+        UPDATE storage SET ended=CAST(unixepoch('subsec')*1000 AS INTEGER) WHERE name=NEW.name AND ended IS NULL AND NEW.status='missing';
+      END;
+      CREATE TRIGGER IF NOT EXISTS storage_delete AFTER DELETE ON copies BEGIN
+        UPDATE storage SET ended=CAST(unixepoch('subsec')*1000 AS INTEGER) WHERE name=OLD.name AND ended IS NULL;
+      END;`);
+    if (this.one<{ user_version: number }>("PRAGMA user_version")?.user_version === 0) {
+      this.database
+        .transaction(() => {
+          if (this.one<{ user_version: number }>("PRAGMA user_version")?.user_version !== 0) return;
+          this.exec("PRAGMA user_version=1");
+          for (const row of this.all<{ at: number; id: string; orb: string; action: string }>("SELECT * FROM events ORDER BY rowid")) {
+            this.record(row.orb, row.id, row.action, row.at);
+          }
+          this.exec("UPDATE copies SET bytes=bytes WHERE snapshot IS NOT NULL AND status!='missing'");
+        })
+        .immediate();
+    }
+  }
+
+  private record(orb: string, id: string, action: string, at: number) {
+    if (action.endsWith(" failed") || action === "Delete retry deferred") {
+      this.run("INSERT INTO meter(id,orb,at,kind,ended) VALUES(?,?,?,'error',?)", id, orb, at, at);
+    } else if (action === "Created" || action === "Resumed" || action === "Paused" || action === "Deleted" || action === "Delete retry succeeded") {
+      this.observe(orb, id, action === "Paused" ? "asleep" : action.startsWith("Delete") ? "deleted" : "awake", at);
+    }
+  }
+
+  observe(
+    orb: string,
+    id: string,
+    state: "awake" | "asleep" | "deleted",
+    at: number,
+    size?: string,
+    rates?: { runningHourly: number | null; asleepHourly: number },
+  ) {
+    this.transaction(() => {
+      if (size && rates)
+        this.run(
+          `UPDATE meter SET size=?, hourly=CASE state WHEN 'awake' THEN ? ELSE ? END
+        WHERE id=? AND size IS NULL AND state IS NOT NULL`,
+          size,
+          rates.runningHourly,
+          rates.asleepHourly,
+          id,
+        );
+      const last = this.one<{ state: string }>("SELECT state FROM meter WHERE id=? AND ended IS NULL", id);
+      if (last?.state === state || (!last && state === "deleted")) return;
+      this.run("UPDATE meter SET ended=? WHERE id=? AND ended IS NULL", at, id);
+      const kind = state === "deleted" ? "delete" : state === "asleep" ? "sleep" : last ? "wake" : "create";
+      const hourly = state === "awake" ? rates?.runningHourly : rates?.asleepHourly;
+      this.run("INSERT INTO meter VALUES(?,?,?,?,?,?,?,?)", id, orb, at, state, kind, state === "deleted" ? at : null, size ?? null, hourly ?? null);
+    });
+  }
+
+  intervals(from: number, to: number, now: number): VmInterval[] {
+    return this.all<{
+      id: string;
+      orb: string;
+      state: VmInterval["state"];
+      size: string | null;
+      hourly: number | null;
+      startedAt: number;
+      endedAt: number;
+      current: VmInterval["state"] | null;
+    }>(
+      `SELECT id,orb,state,size,hourly,max(at,?1) startedAt,min(coalesce(ended,?3),?2) endedAt,
+        (SELECT state FROM meter live WHERE live.id=m.id AND live.ended IS NULL) current
+        FROM meter m WHERE state IN ('awake','asleep') AND at < ?2 AND coalesce(ended,?3)>?1 AND endedAt>startedAt ORDER BY at,rowid`,
+      from,
+      to,
+      now,
+    ).map(({ id, orb, size, current, ...row }) => ({
+      ...row,
+      vmId: `amp:${id}`,
+      name: `Amp · ${id}`,
+      provider: "agent37",
+      repos: [],
+      size: `amp:${size ?? "unknown"}`,
+      machine: size ?? "Size unavailable",
+      amp: { threadId: ampThread(orb), current },
+    }));
+  }
+
+  activity(from: number, to: number) {
+    return this.all<{ at: number; kind: VmEvent["kind"] | "error"; provider: "agent37"; durationMs: null }>(
+      "SELECT at,kind,'agent37' provider,NULL durationMs FROM meter WHERE at>=? AND at<?",
+      from,
+      to,
+    );
   }
 
   async exclusive(orb: string, work: () => Promise<void>) {
@@ -35,8 +137,12 @@ export class AmpJournal extends BunSql {
   }
 
   event(orb: string, id: string, action: string) {
-    this.run("INSERT INTO events VALUES(?,?,?,?)", Date.now(), orb, id, action);
-    this.run("DELETE FROM events WHERE rowid <= (SELECT max(rowid)-500 FROM events)");
+    const at = Date.now();
+    this.transaction(() => {
+      this.run("INSERT INTO events VALUES(?,?,?,?)", at, orb, id, action);
+      this.record(orb, id, action, at);
+      this.run("DELETE FROM events WHERE rowid <= (SELECT max(rowid)-500 FROM events)");
+    });
   }
 
   report(snapshots: boolean): AmpLifecycle {

@@ -12,6 +12,7 @@ import { hoursPerMonth, isAwake, removeLabel, unusedVms, vmTitle } from "@/lib/v
 import { ago, api, useTick } from "./api.ts";
 import { ProviderLogo } from "./brand.tsx";
 import { BudgetSection } from "./Budget.tsx";
+import { AmpUsage } from "./AmpUsage.tsx";
 import { Rolling } from "./motion.tsx";
 import { Section } from "./Page.tsx";
 import { rate, unitPrice } from "./price.tsx";
@@ -55,7 +56,7 @@ export function Costs({ overview, range }: { overview: Overview; range: Range })
       <BudgetSection budget={overview.budget} />
       {error && <FieldError>{error}</FieldError>}
       <UnusedVms overview={overview} />
-      {report && <Report report={report} added={added} />}
+      {report && <Report key={range} report={report} added={added} />}
     </>
   );
 }
@@ -121,6 +122,7 @@ function monthlyPrice({ hourly, diskOnly }: VmCost) {
 }
 
 function Report({ report, added }: { report: UsageReport; added: string[] }) {
+  const orbs = report.vms.filter(vm => vm.vmId.startsWith("amp:"));
   const awake = report.providers.reduce((total, provider) => total + provider.awakeMs, 0);
   const asleep = report.providers.reduce((total, provider) => total + provider.asleepMs, 0);
   // Providers in use first, then the rest. One that prices each VM on its own (AWS) has nothing to show until added.
@@ -141,7 +143,7 @@ function Report({ report, added }: { report: UsageReport; added: string[] }) {
         </div>
         <p className="text-xs text-muted-foreground">
           Estimate from each provider's published prices, at full use of each VM's size
-          {report.vms.some((vm) => vm.machine && ["aws", "vast", "agent37", "computesdk"].includes(vm.provider)) && ", or from the VM's own price where it has one"}. Storage billed per GiB is not included
+          {report.vms.some((vm) => vm.machine && ["aws", "vast", "agent37", "computesdk"].includes(vm.provider)) && ", or from the VM's own price where it has one"}. Storage billed per GiB is excluded except for measured Amp snapshots
           {report.total.partial && ", and + marks time without a known price"}.
           {report.repos.length > 0 && " A VM's cost is split over its repositories and threads by the turns they ran."}
         </p>
@@ -155,8 +157,9 @@ function Report({ report, added }: { report: UsageReport; added: string[] }) {
         )}
       </div>
 
+      {(orbs.length > 0 || report.snapshots.some(s => s.estimate)) && <AmpUsage vms={orbs} from={report.from} to={report.to} />}
       <div className="grid grid-cols-1 items-start gap-10 xl:grid-cols-2">
-        {report.vms.length === 0 ? (
+        {report.providers.length === 0 ? (
           <Empty className="border border-dashed xl:col-span-2">
             <EmptyHeader>
               <EmptyMedia variant="icon">
@@ -247,9 +250,9 @@ function Report({ report, added }: { report: UsageReport; added: string[] }) {
                     <ProviderLogo id={snapshot.provider} className="size-5" />
                     <span className="truncate">{label(snapshot.provider)}</span>
                   </span>,
-                  snapshot.kind === "base" ? "Base" : "Sleep",
+                  snapshot.kind === "base" ? "Base" : snapshot.kind === "checkpoint" ? "Sleep" : `Amp ${snapshot.kind}`,
                   String(snapshot.count),
-                  days(snapshot.heldMs),
+                  days(snapshot.heldMs) + (snapshot.estimate ? ` · ${money(snapshot.estimate)}` : ""),
                 ],
               }))}
             />

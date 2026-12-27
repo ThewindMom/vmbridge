@@ -6,6 +6,8 @@ import { mayBeAwake } from "./fleet.ts";
 import { asleepDiskOnly, comparable, cost, estimate, pricing } from "./pricing.ts";
 import { hasSize, machineLabel } from "./providers/index.ts";
 import type { Store, VmRow } from "./store.ts";
+import type { AmpJournal } from "./bun/amp-journal.ts";
+import { agent37Rates } from "./providers/agent37.ts";
 
 /**
  * Awake: VM Bridge is connected to its T3 server, or the VM may still run at its provider, such as while VM Bridge
@@ -16,6 +18,7 @@ export type VmUsageState = "awake" | "asleep";
 
 /** One stretch of a VM awake or asleep. */
 export interface VmInterval {
+  amp?: { threadId?: string; current: VmUsageState | null };
   vmId: string;
   name: string;
   provider: PastProviderId;
@@ -33,6 +36,7 @@ export interface VmInterval {
 /** The cost of part of an interval: at the VM's own price when it has one, else at the provider's published prices. */
 export function intervalCost(interval: Pick<VmInterval, "provider" | "size" | "hourly">, awakeMs: number, asleepMs: number) {
   if (interval.hourly !== null) return cost(awakeMs, interval.hourly, asleepMs, interval.hourly);
+  if (interval.size.startsWith("amp:")) return { amount: 0, partial: true };
   // microsandbox bills awake time by each VM's compute tier (Shared vs Performance), recorded via Driver.machine.
   // When the tier is unknown, keep asleep disk pricing exact and mark awake time partial rather than assuming Shared.
   if (interval.provider === "microsandbox" && awakeMs > 0) {
@@ -47,7 +51,8 @@ export function intervalCost(interval: Pick<VmInterval, "provider" | "size" | "h
 /** How long a base snapshot or sleep checkpoint was kept at its provider. */
 export interface SnapshotSpan {
   provider: PastProviderId;
-  kind: "base" | "checkpoint";
+  kind: SnapshotUsage["kind"];
+  bytes?: number | null;
   snapshot: string;
   size: VmSize | null;
   vmId: string | null;
@@ -56,6 +61,10 @@ export interface SnapshotSpan {
 }
 
 const hourMs = 3_600_000;
+
+export function storageCost(bytes: number | null, ms: number) {
+  return { amount: (((bytes ?? 0) / 2 ** 30) * agent37Rates.diskGibHour * ms) / hourMs, partial: bytes === null };
+}
 
 /** How often open intervals are saved, which bounds what a crash loses. */
 export const heartbeatMs = 60_000;
@@ -84,6 +93,7 @@ const spanKey = (provider: string, snapshot: string) => `${provider}\n${snapshot
  * snapshots stay open across restarts: the provider keeps them, and bills them, while VM Bridge is down.
  */
 export class Usage {
+  amp?: AmpJournal;
   constructor(
     private readonly store: Store,
     /** IDs of the VMs connected now. */
@@ -243,10 +253,11 @@ export class Usage {
          FROM vm_usage WHERE started_at < ?2 AND (open = 1 OR ended_at > ?1) ORDER BY started_at, id`,
       from, to,
     );
-    return rows.flatMap(({ open, repos, ...row }) => {
+    const intervals: VmInterval[] = rows.flatMap(({ open, repos, ...row }) => {
       const span = clip(row.startedAt, open ? now : row.endedAt, from, to);
       return span ? [{ ...row, ...span, repos: JSON.parse(repos) as string[] }] : [];
     });
+    return this.amp ? intervals.concat(this.amp.intervals(from, to, now)) : intervals;
   }
 
   /** Snapshot spans overlapping `from` to `to`, clipped to it. Open ones run to `now`. */
@@ -256,6 +267,15 @@ export class Usage {
          FROM snapshot_usage WHERE started_at < ?2 AND (open = 1 OR ended_at > ?1) ORDER BY started_at, id`,
       from, to,
     );
+    if (this.amp)
+      rows.push(
+        ...this.amp.all<SnapshotSpan & { open: number }>(
+          `SELECT 'agent37' provider, kind, snapshot, bytes, NULL size, NULL vmId, at startedAt, ended endedAt, ended IS NULL open
+       FROM storage WHERE at<? AND (ended IS NULL OR ended>?)`,
+          to,
+          from,
+        ),
+      );
     return rows.flatMap(({ open, ...row }) => {
       const span = clip(row.startedAt, open ? now : row.endedAt, from, to);
       return span ? [{ ...row, ...span }] : [];
@@ -267,11 +287,12 @@ export class Usage {
     const to = Math.min(until, now);
     const intervals = this.intervals(from, to, now);
 
-    const vms = new Map<string, { name: string; provider: PastProviderId; size: VmSize; machine: string | null; awakeMs: number; asleepMs: number; repos: Set<string>; estimates: Estimate[] }>();
+    const vms = new Map<string, { amp?:VmInterval['amp']; name: string; provider: PastProviderId; size: VmSize; machine: string | null; awakeMs: number; asleepMs: number; repos: Set<string>; estimates: Estimate[] }>();
     for (const interval of intervals) {
       const length = interval.endedAt - interval.startedAt;
       const vm = vms.get(interval.vmId) ?? { name: interval.name, provider: interval.provider, size: interval.size, machine: null, awakeMs: 0, asleepMs: 0, repos: new Set(), estimates: [] };
       vms.set(interval.vmId, vm);
+      if (interval.amp) vm.amp = interval.amp;
       vm.name = interval.name;
       // The latest machine, as an AWS VM can claim another instance after its first is released.
       vm.machine = interval.machine ?? vm.machine;
@@ -284,11 +305,12 @@ export class Usage {
       for (const url of interval.repos) vm.repos.add(githubName(url) ?? url);
     }
 
-    const vmUsage = [...vms].map(([vmId, { estimates, repos: _, ...vm }]) => ({
+    const vmUsage = [...vms].map(([vmId, { estimates, repos: _, amp, ...vm }]) => ({
       vmId,
       ...vm,
+      ...(amp && { ampThread: amp.threadId, ampState: amp.current }),
       sizeLabel: machineLabel(vm),
-      deleted: !this.store.vm(vmId) && !this.db.one("SELECT 1 FROM capy_sandboxes WHERE id = ?", vmId),
+      deleted: amp ? amp.current === null : !this.store.vm(vmId) && !this.db.one("SELECT 1 FROM capy_sandboxes WHERE id = ?", vmId),
       estimate: combine(estimates),
     }));
 
@@ -330,7 +352,20 @@ export class Usage {
     const snapshots = new Map<string, SnapshotUsage & { names: Set<string> }>();
     for (const span of this.snapshotSpans(from, to, now)) {
       const key = `${span.provider}:${span.kind}`;
-      const entry = snapshots.get(key) ?? { provider: span.provider, kind: span.kind, count: 0, heldMs: 0, names: new Set() };
+      const entry: SnapshotUsage & { names: Set<string> } = snapshots.get(key) ?? {
+        provider: span.provider,
+        kind: span.kind,
+        count: 0,
+        heldMs: 0,
+        names: new Set(),
+      };
+      if (span.bytes !== undefined) {
+        const charge = storageCost(span.bytes, span.endedAt - span.startedAt);
+        entry.estimate = entry.estimate ? combine([entry.estimate, charge]) : charge;
+        const provider = providers.find((p) => p.provider === span.provider);
+        if (provider) provider.estimate = combine([provider.estimate, charge]);
+        else providers.push({ provider: span.provider, awakeMs: 0, asleepMs: 0, estimate: charge });
+      }
       entry.names.add(span.snapshot);
       entry.count = entry.names.size;
       entry.heldMs += span.endedAt - span.startedAt;

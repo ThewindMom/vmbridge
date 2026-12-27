@@ -1,4 +1,4 @@
-import type { AmpLifecycle, AmpOrb, AmpSizes } from "@vmbridge/contracts";
+import type { AmpCharges, AmpLifecycle, AmpOrb, AmpSizes } from "@vmbridge/contracts";
 import type { AmpJournal } from "./bun/amp-journal.ts";
 import { agent37Rates, vmCompute } from "./providers/agent37.ts";
 import { quote } from "./vm/runtime.ts";
@@ -56,6 +56,26 @@ function agent37(key: string, signal: AbortSignal) {
   };
 }
 
+export async function ampCharges(key: string, db: AmpJournal, start: number, end: number): Promise<AmpCharges> {
+  const from = new Date(start).toISOString().slice(0, 10);
+  const to = new Date(end - 1).toISOString().slice(0, 10);
+  const request = agent37(key, AbortSignal.timeout(12000));
+  const { instances } = await request<{ instances: { id: string; compute_micros: number; awake_minutes: number }[] | null }>(
+    "GET",
+    `/usage?from=${from}&to=${to}`,
+  );
+  if (!instances) throw new Error("Agent37 did not return per-instance charges.");
+  // The API also returns unrelated VMs, model costs and wallet-wide totals. Only expose this bridge's orbs.
+  const own = new Set(db.all<{ id: string }>("SELECT DISTINCT id FROM meter WHERE state IS NOT NULL").map((row) => row.id));
+  const copies = new Set(db.all<{ snapshot: string }>("SELECT snapshot FROM storage").map((row) => row.snapshot));
+  const result: AmpCharges = { from, to, instances: [], snapshots: 0 };
+  for (const row of instances) {
+    if (own.has(row.id)) result.instances.push({ id: row.id, amount: row.compute_micros / 1e6, minutes: row.awake_minutes });
+    else if (copies.has(row.id)) result.snapshots += row.compute_micros / 1e6;
+  }
+  return result;
+}
+
 async function orbs(request: ReturnType<typeof agent37>) {
   const { data } = await request<{ data: Instance[] }>("GET", "/instances");
   return data.filter((vm) => vm.metadata?.controller === owner && vm.metadata.amp_orb);
@@ -72,6 +92,21 @@ export const ampCatalog: AmpSizes["sizes"] = Array.from(ampSizes, ([name, spec])
   const { runningHourly, asleepHourly } = prices(spec.type, spec);
   return { name, ...spec, runningHourly: runningHourly!, asleepHourly };
 }).sort((a, b) => a.runningHourly - b.runningHourly);
+
+function meter(db: AmpJournal, vm: Instance) {
+  if (!["running", "sleeping", "stopped"].includes(vm.status)) return;
+  const size = vm.metadata!.size;
+  const spec = ampSizes.get(size ?? "");
+  const resources = vm.resources ?? spec;
+  db.observe(
+    vm.metadata!.amp_orb!,
+    vm.id,
+    vm.status === "running" ? "awake" : "asleep",
+    Date.now(),
+    size,
+    resources && prices(vm.type ?? spec?.type, resources),
+  );
+}
 
 export async function listAmp(key: string): Promise<AmpOrb[]> {
   const instances = await orbs(agent37(key, AbortSignal.timeout(30_000)));
@@ -124,7 +159,7 @@ async function inspectCopy(db: AmpJournal, request: Request37, name: string) {
   db.run(
     "UPDATE copies SET status=?,bytes=?,snapshot=coalesce(snapshot,?) WHERE name=?",
     status,
-    revision?.size_bytes ?? null,
+    valid ? revision.size_bytes : null,
     valid ? revision.snapshot_id : null,
     name,
   );
@@ -175,12 +210,16 @@ export async function reconcileAmp(key: string, db: AmpJournal) {
   const request = agent37(key, AbortSignal.timeout(90_000));
   const review: AmpLifecycle["review"] = [];
   try {
-    const instances = await orbs(request);
     const known = db.all<Machine>("SELECT * FROM machines");
+    const started = Date.now();
+    const instances = await orbs(request);
+    const changed = (orb: string, id: string) =>
+      db.one("SELECT 1 FROM jobs WHERE orb=? AND until_ms>? UNION ALL SELECT 1 FROM meter WHERE id=? AND at>=?", orb, Date.now(), id, started);
     for (const vm of instances) {
       const { id, status } = vm;
       const orb = vm.metadata!.amp_orb!;
       const row = known.find((m) => m.id === id && m.orb === orb);
+      if (row && !changed(orb,id)) meter(db,vm);
       if (instances.filter((m) => m.metadata?.amp_orb === orb).length > 1) {
         review.push({ orb, id, reason: "Duplicate orb ID" });
       } else if (!row) {
@@ -212,6 +251,8 @@ export async function reconcileAmp(key: string, db: AmpJournal) {
     }
     for (const { id, orb, expected } of known) {
       if (instances.some((vm) => vm.id === id && vm.metadata?.amp_orb === orb)) continue;
+      if (changed(orb, id)) continue;
+      db.observe(orb, id, "deleted", Date.now());
       if (expected === "delete") db.run("DELETE FROM machines WHERE id=? AND expected='delete'", id);
       else review.push({ orb, id, reason: "Missing from Agent37" });
     }
@@ -263,7 +304,10 @@ async function dispatch(request: Request37, db: AmpJournal, job: Job) {
   const cache = snapshot ? JSON.stringify([snapshot, size]) : null;
   if (!vm) {
     if (op !== "spawn") {
-      if (op === "delete") db.run("DELETE FROM machines WHERE orb=?", orb);
+      if (op === "delete") {
+        for (const { id } of db.all<Machine>("SELECT id FROM machines WHERE orb=?", orb)) db.observe(orb, id, "deleted", Date.now());
+        db.run("DELETE FROM machines WHERE orb=?", orb);
+      }
       return;
     }
     if (!spec || !token || job.image !== image) throw new Error("Expected a known Amp size, spawn credential and the standard Amp image.");
@@ -303,6 +347,7 @@ async function dispatch(request: Request37, db: AmpJournal, job: Job) {
   const id = vm.id;
   const expected = op === "spawn" ? "running" : op === "pause" ? "sleeping" : "delete";
   db.run("INSERT OR REPLACE INTO machines(id,orb,expected) VALUES(?,?,?)", id, orb, expected);
+  meter(db,vm);
   if (op === "delete") {
     await request("DELETE", path);
     db.run("DELETE FROM machines WHERE id=?", id);
@@ -315,6 +360,7 @@ async function dispatch(request: Request37, db: AmpJournal, job: Job) {
   let transition = false;
   for (;;) {
     if (op === "pause" && ["sleeping", "stopped"].includes(vm.status)) {
+      meter(db,vm);
       db.event(orb, id, "Paused");
       if (cache) {
         const previous = db.one<{ name: string }>("SELECT name FROM copies WHERE source=? AND cache=? ORDER BY rowid DESC LIMIT 1", id, cache);
@@ -336,6 +382,7 @@ async function dispatch(request: Request37, db: AmpJournal, job: Job) {
     await Bun.sleep(1000);
     vm = await request<Instance>("GET", path);
   }
+  meter(db,vm);
   // Exec defaults to the image's user. Keep the credential out of the instance's persistent configuration.
   const command = `test "$(id -un)" = user && cd /home/user && export ORB_TOKEN=${quote(token!)} AMP_URL=${quote(job.url || "https://ampcode.com")} && exec amp orb bootstrap`;
   const result = await request<{ pid: number }>("POST", `${path}/exec`, { command, background: true });

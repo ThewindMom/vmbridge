@@ -15,7 +15,7 @@ import { agentName } from "./gateway/agents.ts";
 import { githubName } from "./gateway/repos.ts";
 import { pastSizeLabel } from "./providers/index.ts";
 import type { Store, VmEvent } from "./store.ts";
-import { intervalCost, type Usage } from "./usage.ts";
+import { intervalCost, storageCost, type Usage } from "./usage.ts";
 
 /**
  * The midnight starting each calendar day in `timeZone` that overlaps `from` to `to`.
@@ -117,6 +117,7 @@ export function analyticsReport(
       const start = Math.max(interval.startedAt, day.start);
       const end = Math.min(interval.endedAt, starts[index + 1] ?? Infinity);
       if (end <= start) break;
+      if (interval.amp?.threadId && interval.state === "awake") day.threadIds.add(interval.amp.threadId);
       const awakeMs = interval.state === "awake" ? end - start : 0;
       const asleepMs = interval.state === "asleep" ? end - start : 0;
       const part = intervalCost(interval, awakeMs, asleepMs);
@@ -130,9 +131,21 @@ export function analyticsReport(
     }
   }
 
-  const events = store.vmEvents(from, to);
+  for (const span of usage.snapshotSpans(from, to, now)) {
+    if (span.bytes === undefined) continue;
+    for (let i = dayIndex(span.startedAt); i < days.length; i++) {
+      const day = days[i]!;
+      const ms = Math.min(span.endedAt, starts[i + 1] ?? Infinity) - Math.max(span.startedAt, day.start);
+      if (ms <= 0) break;
+      const row = day.byProvider.get(span.provider) ?? { provider: span.provider, awakeMs: 0, asleepMs: 0, estimate: { amount: 0, partial: false } };
+      row.estimate = add(row.estimate, storageCost(span.bytes, ms));
+      day.byProvider.set(span.provider, row);
+    }
+  }
+  const events = [...store.vmEvents(from, to), ...(usage.amp?.activity(from, to) ?? [])];
   for (const event of events) {
     const day = days[dayIndex(event.at)]!;
+    if (event.kind === "error") day.errorCounts.set(event.provider,(day.errorCounts.get(event.provider) ?? 0)+1);
     if (event.kind === "create") day.created++;
     else if (event.kind === "delete") day.deleted++;
     else if (event.kind === "wake") day.wakes++;
@@ -204,12 +217,17 @@ export function analyticsReport(
     })),
     providers,
     sizes: [...sizes.values()]
-      .map(({ vms, ...size }): SizeActivity => ({ ...size, label: pastSizeLabel(size.provider, size.size), vms: vms.size }))
+      .map(({ vms, ...size }): SizeActivity => ({
+        ...size,
+        label: size.size.startsWith("amp:") ? `Amp · ${size.size.slice(4)}` : pastSizeLabel(size.provider, size.size),
+        vms: vms.size,
+      }))
       .sort((a, b) => b.awakeMs - a.awakeMs),
     repos: [...repos.values()].sort((a, b) => b.awakeMs - a.awakeMs || b.turns - a.turns),
     agents: [...agentTurns.values()].map(({ threadIds, ...entry }) => ({ ...entry, threads: threadIds.size })).sort((a, b) => b.turns - a.turns),
     snapshots: costs.snapshots,
-    threads: new Set(turns.map((turn) => turn.threadId)).size,
+    ...(usage.amp && { ampVms: costs.vms.filter((vm) => vm.vmId.startsWith("amp:")) }),
+    threads: new Set(days.flatMap((day) => [...day.threadIds])).size,
     total: costs.total,
   };
 }

@@ -8,6 +8,7 @@ import { Admin } from "./admin.ts";
 import { CapySandboxes } from "./capy.ts";
 import { CapyConnector } from "./bun/capy-connector.ts";
 import { AmpConnector } from "./bun/amp.ts";
+import { AmpJournal } from "./bun/amp-journal.ts";
 import { recordAccess } from "./auth/access-log.ts";
 import { Clients } from "./auth/clients.ts";
 import { DashboardAuth } from "./auth/dashboard.ts";
@@ -277,6 +278,7 @@ async function serveBridge(options: StartOptions, publicUrl: string | null, dir:
   const capySandboxes = new CapySandboxes(bridge.store.db, settings, secrets, fleet, traffic);
   const capy = new CapyConnector({ secrets, traffic, fleet, sandboxes: capySandboxes, dir });
   const amp = new AmpConnector(dir, secrets, () => fleet.emit("changed"));
+  usage.amp = new AmpJournal(dir);
   const admin = new Admin({ ...bridge, version, startedAt: Date.now(), network, passwordSource: null, update, capy, amp });
   gateway.vms = vmRoutes({ ...bridge, overview: () => admin.overview() });
   if (process.platform === "darwin") {
@@ -486,6 +488,7 @@ async function serveBridge(options: StartOptions, publicUrl: string | null, dir:
       hub.close();
       fleet.close();
       usage.close();
+      usage.amp?.close();
       settings.set("served", { version, schema: migrations.length, until: Date.now() });
       db.close();
     },
