@@ -100,8 +100,9 @@ export class Usage {
     private readonly awake: () => Iterable<string>,
     /** Whether a VM's machine stopped and waits for its provider to have room for it (see `Fleet.waitingForMachine`). */
     private readonly waiting: (vmId: string) => boolean = () => false,
+    readOnly = false,
   ) {
-    this.endAwake();
+    if (!readOnly) this.endAwake();
   }
 
   private get db(): Sql {

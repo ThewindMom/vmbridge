@@ -1,6 +1,7 @@
 // VM Bridge on Bun: the server, timers and files on this machine. Bun-only pieces live here and in bun/, so the rest
 // can run elsewhere too.
 import { Database } from "bun:sqlite";
+import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { ServerWebSocket, WebSocketHandler } from "bun";
@@ -128,6 +129,10 @@ export function linkManager(action?: string, name?: string) {
  * for an `encryption.key` file. Throws when the key at hand is not the database's, since such a backup would be useless.
  */
 export function backupInto(folder: string, dir = dataDir()) {
+  if (existsSync(join(dir, "amp.sqlite"))) {
+    const journal = new Database(join(dir, "amp.sqlite"), { readonly: true });
+    try { copyDatabase(journal, join(folder, "amp.sqlite")); } finally { journal.close(); }
+  }
   const copy = databasePath(folder);
   const live = new Database(databasePath(dir), { readonly: true });
   try {
@@ -277,8 +282,41 @@ async function serveBridge(options: StartOptions, publicUrl: string | null, dir:
   };
   const capySandboxes = new CapySandboxes(bridge.store.db, settings, secrets, fleet, traffic);
   const capy = new CapyConnector({ secrets, traffic, fleet, sandboxes: capySandboxes, dir });
+  const journal = (usage.amp = new AmpJournal(dir));
   const amp = new AmpConnector(dir, secrets, () => fleet.emit("changed"));
-  usage.amp = new AmpJournal(dir);
+  let cursor = 0;
+  let lastState = amp.state;
+  const ampEvents = (initial = false) => {
+    if (lastState !== amp.state) {
+      lastState = amp.state;
+      traffic.record({ kind: "system", operation: `Amp connector ${amp.state}`, status: amp.state === "failed" ? "error" : "ok" });
+      if (amp.state === "failed")
+        fleet.emit("notice", { tag: "amp-connector", title: "Amp disconnected", body: "VM Bridge will retry. Check Accounts → Amp." });
+    }
+    const rows = journal.all<{ seq: number; at: number; orb: string; id: string; action: string; ms: number | null }>(
+      "SELECT e.rowid seq,e.*,t.ms FROM events e LEFT JOIN timing t ON t.event=e.rowid WHERE e.rowid>? ORDER BY e.rowid",
+      cursor,
+    );
+    for (const row of rows) {
+      cursor = row.seq;
+      const failure = /failed|deferred|refused|exhausted/i.test(row.action);
+      traffic.record(
+        {
+          kind: "provider",
+          provider: "agent37",
+          ampId: row.id || row.orb,
+          operation: `Amp · ${row.action} · ${row.id || row.orb}`,
+          status: failure ? "error" : "ok",
+          durationMs: row.ms ?? undefined,
+        },
+        row.at,
+      );
+      if (failure && !initial)
+        fleet.emit("notice", { tag: `amp-${row.orb}`, title: `Amp: ${row.action}`, body: `${row.id || row.orb} · Check Accounts → Amp.` });
+    }
+    if (rows.length && !initial) fleet.emit("changed");
+  };
+  ampEvents(true);
   const admin = new Admin({ ...bridge, version, startedAt: Date.now(), network, passwordSource: null, update, capy, amp });
   gateway.vms = vmRoutes({ ...bridge, overview: () => admin.overview() });
   if (process.platform === "darwin") {
@@ -441,6 +479,7 @@ async function serveBridge(options: StartOptions, publicUrl: string | null, dir:
   void compact.run();
   if (compiled) void release.job.run();
   const stopJobs = runJobs([
+    {name:"Amp dispatch events",everyMs:2000,run:async()=>ampEvents()},
     ...bridgeJobs({ hub, linkedTasks, fleet, boat, stats, openCodeSessions, usage, budget, facts, traffic }),
     localSkills,
     { name: "Capy sandboxes", everyMs: 120_000, run: () => capySandboxes.maintain(capy.status().state === "running") },

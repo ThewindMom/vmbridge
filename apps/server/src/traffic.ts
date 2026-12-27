@@ -75,15 +75,16 @@ export class Traffic {
     return [...this.events, ...this.rpc, ...this.http].sort((a, b) => a.id - b.id);
   }
 
-  record(event: Omit<TrafficEvent, "id" | "at">): void {
-    const entry: TrafficEvent = { ...event, id: this.nextId++, at: Date.now(), operation: event.operation.slice(0, operationLength) };
+  record(event: Omit<TrafficEvent, "id" | "at">, at = Date.now()): void {
+    const entry: TrafficEvent = { ...event, id: this.nextId++, at, operation: event.operation.slice(0, operationLength) };
     if (entry.reason) entry.reason = shortReason(entry.reason);
     const request = entry.kind === "rpc" || entry.kind === "http";
     if (!request && entry.vmId) entry.vmName ??= this.db?.one<{ name: string }>("SELECT name FROM vms WHERE id = ?", entry.vmId)?.name;
     const list = entry.kind === "rpc" ? this.rpc : entry.kind === "http" ? this.http : this.events;
     list.push(entry);
     if (list.length > (list === this.events ? keptEvents : keptRequests)) list.shift();
-    if (entry.kind === "provider" || entry.kind === "system") this.keep(entry);
+    // Amp failures already persist in its dispatch journal and count in Activity there.
+    if (!entry.ampId && (entry.kind === "provider" || entry.kind === "system")) this.keep(entry);
     for (const listener of this.listeners) listener(entry);
   }
 

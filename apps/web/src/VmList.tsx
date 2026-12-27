@@ -1,7 +1,9 @@
 import { memo, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { Search01Icon } from "@hugeicons/core-free-icons";
-import type { CapySandbox, Overview, VmInfo } from "@vmbridge/contracts";
+import type { AmpMetrics, AmpOrb, CapySandbox, Overview, VmInfo } from "@vmbridge/contracts";
+import { api } from "./api.ts";
+import { rate } from "./price.tsx";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
@@ -9,8 +11,8 @@ import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/in
 import { Kbd } from "@/components/ui/kbd";
 import { cn } from "@/lib/utils";
 import { actionLabel, canSleep, canWake, costNow, fleetCost, nextAction, removeLabel, vmFilters, vmRank, vmStatus, vmSubtitle, vmTitle, type VmAction, type VmFilter } from "@/lib/vm-status";
-import { ProviderLogo } from "./brand.tsx";
-import { useNarrow } from "./Canvas.tsx";
+import { AmpLogo, ProviderLogo } from "./brand.tsx";
+import { useAmpInventory, useNarrow } from "./Canvas.tsx";
 import { money } from "./Costs.tsx";
 import { CapyStatusLabel, ManagedByCapy, monthCost, VmStatusLabel } from "./VmStatus.tsx";
 
@@ -111,9 +113,20 @@ export const VmList = memo(function VmList({
 
   const sandboxes = overview.capy?.sandboxes ?? [];
   const shownSandboxes = sandboxes.filter((sandbox) => capyFilters[filter](sandbox) && [sandbox.name, sandbox.providerLabel, sandbox.sizeLabel, sandbox.dock].join("\n").toLowerCase().includes(needle));
-  const count = (id: VmFilter) => overview.vms.filter(vmFilters[id].match).length + sandboxes.filter(capyFilters[id]).length;
+  const inventory = useAmpInventory(overview.amp?.hasKey);
+  const orbs = inventory?.rows ?? [];
+  const filtered = (id: VmFilter) =>
+    orbs.filter(
+      (vm) =>
+        id === "all" ||
+        (id === "needs-you" ? vm.review || vm.status === "error" : id === "awake" ? vm.status === "running" : ["sleeping", "stopped"].includes(vm.status)),
+    );
+  const visible = filtered(filter).filter((vm) =>
+    ["Amp Agent37", vm.id, vm.title, vm.size, vm.orb, vm.orb.replace(/^amp-/, "T-"), vm.status].join(" ").toLowerCase().includes(needle),
+  );
+  const count = (id: VmFilter) => overview.vms.filter(vmFilters[id].match).length + sandboxes.filter(capyFilters[id]).length + filtered(id).length;
   const total = count("all");
-  const cost = fleetCost([...overview.vms, ...sandboxes]);
+  const cost = fleetCost([...overview.vms, ...sandboxes, ...orbs.map((vm) => ({ cost: vm }))]);
 
   return (
     <div className={cn("flex h-full flex-col", detailsOpen && "lg:pr-[412px]")} onKeyDown={onKeyDown}>
@@ -153,7 +166,8 @@ export const VmList = memo(function VmList({
           {controls}
         </div>
 
-        {total === 0 ? (
+        {inventory?.stale && <p role="alert" className="px-4 py-2 text-sm text-destructive">Agent37 unavailable. Amp inventory may be out of date.</p>}
+        {total === 0 && overview.amp?.hasKey && !inventory ? <p role="status" className="p-4">Checking Agent37…</p> : total === 0 ? (
           <Empty>
             <EmptyHeader>
               <EmptyTitle>No VMs yet</EmptyTitle>
@@ -205,8 +219,9 @@ export const VmList = memo(function VmList({
               {shownSandboxes.map((sandbox) => (
                 <CapyRow key={sandbox.id} sandbox={sandbox} />
               ))}
+              {visible.map(vm=><AmpRow key={vm.id} vm={vm}/>)}
             </ul>
-            {shown.length + shownSandboxes.length === 0 && <p className="px-4 py-10 text-center text-sm text-muted-foreground">No VMs match.</p>}
+            {shown.length + shownSandboxes.length + visible.length === 0 && <p className="px-4 py-10 text-center text-sm text-muted-foreground">No VMs match.</p>}
           </div>
         )}
       </div>
@@ -292,6 +307,82 @@ function VmRow({
   );
 }
 
+function AmpRow({ vm }: { vm: AmpOrb }) {
+  const [open, setOpen] = useState(false);
+  const [samples, setSamples] = useState<AmpMetrics | string>("Loading metrics…");
+  const thread = /^amp-([a-f\d-]{36})(?:-tools)?$/i.exec(vm.orb)?.[1];
+  useEffect(() => {
+    if (!open) return;
+    let current = true;
+    const read = () =>
+      api<AmpMetrics>(`/amp/metrics?id=${encodeURIComponent(vm.id)}`).then(
+        (data) => current && setSamples(data),
+        () => current && setSamples("Metrics unavailable."),
+      );
+    void read();
+    const timer = setInterval(read, 60000);
+    return () => {
+      current = false;
+      clearInterval(timer);
+    };
+  }, [open, vm.id]);
+  return (
+    <li className="border-b text-sm">
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => setOpen(!open)}
+        className={cn("grid w-full cursor-pointer grid-cols-[2rem_minmax(0,1fr)_auto] items-center gap-3 px-3 py-3 text-left hover:bg-muted/50", columns)}
+      >
+        <AmpLogo className="size-8 @3xl:col-start-2" />
+        <span className="truncate">
+          {vm.title || `Amp · ${vm.id}`}
+          <span className="block truncate text-xs text-muted-foreground">
+            {vm.size} · {vm.id} · {open ? "Hide details" : "Details"}
+          </span>
+        </span>
+        <span className="capitalize">{vm.review || vm.status}</span>
+        <span className="hidden text-right font-mono text-xs @3xl:block">{rate(vm.hourly)}</span>
+        <span className="hidden text-right font-mono text-xs @3xl:block">{vm.month ? money(vm.month) : "—"}</span>
+      </button>
+      {open && (
+        <div className="space-y-2 bg-muted/30 px-5 py-4 text-xs">
+          <p className="break-all">
+            {vm.orb} · {vm.status} · {rate(vm.hourly)} {vm.month && `· ${money(vm.month)} this month`}
+          </p>
+          {thread && (
+            <a className="inline-block underline" target="_blank" rel="noreferrer" href={`https://ampcode.com/threads/T-${thread}`}>
+              Open Amp thread ↗
+            </a>
+          )}
+          {vm.resources && (
+            <p>
+              {vm.resources.cpu} vCPU · {vm.resources.memory} GB memory · {vm.resources.disk} GB disk
+            </p>
+          )}
+          {typeof samples === "string" ? (
+            samples
+          ) : !samples.length ? (
+            "No samples in the last 24 hours."
+          ) : (
+            <>
+              <p className="text-muted-foreground">Last samples and 24-hour peaks</p>
+              {samples.map((s) => (
+                <div key={s.label} className="flex flex-wrap items-center gap-2">
+                  <span className="w-14">{s.label === "cpu_cores" ? "CPU" : s.label === "memory_bytes" ? "Memory" : "Disk"}</span>
+                  <meter aria-label={s.label} value={s.last} max={s.limit} />
+                  {((100 * s.last) / s.limit).toFixed(1)}% · peak {((100 * s.peak) / s.limit).toFixed(1)}%{" "}
+                  <time className="text-muted-foreground">{new Date(s.at).toLocaleString()}</time>
+                </div>
+              ))}
+            </>
+          )}
+        </div>
+      )}
+    </li>
+  );
+}
+
 /** Capy alone puts its VMs to sleep and deletes them, so there is nothing to select or open. */
 function CapyRow({ sandbox }: { sandbox: CapySandbox }) {
   const { cost } = sandbox;
@@ -304,7 +395,12 @@ function CapyRow({ sandbox }: { sandbox: CapySandbox }) {
         <span className="hidden truncate text-xs text-muted-foreground @3xl:block">{sandbox.sizeLabel}</span>
       </div>
       <CapyStatusLabel state={sandbox.state} className="col-start-3 row-start-2 @3xl:col-start-auto @3xl:row-start-auto @3xl:text-sm" />
-      <span className={cn("col-start-4 row-span-2 row-start-1 text-right font-mono text-xs text-muted-foreground @3xl:col-start-auto @3xl:row-span-1 @3xl:row-start-auto", cost.hourly && !cost.diskOnly && "@3xl:text-foreground")}>
+      <span
+        className={cn(
+          "col-start-4 row-span-2 row-start-1 text-right font-mono text-xs text-muted-foreground @3xl:col-start-auto @3xl:row-span-1 @3xl:row-start-auto",
+          cost.hourly && !cost.diskOnly && "@3xl:text-foreground",
+        )}
+      >
         <span className="sr-only">Cost now: </span>
         {costNow(cost)}
       </span>

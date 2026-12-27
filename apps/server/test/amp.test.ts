@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ampCharges, dispatchAmp, listAmp, reconcileAmp, removeCopy } from "../src/amp.ts";
+import { ampCharges, dispatchAmp, expiredProjects, listAmp, reconcileAmp, removeCopy } from "../src/amp.ts";
 import { AmpJournal } from "../src/bun/amp-journal.ts";
 import { parseAmpUsage } from "../src/bun/amp.ts";
 import { analyticsReport } from "../src/analytics.ts";
@@ -71,7 +71,7 @@ test("Amp storage costs remain after a snapshot is removed", () => {
   const report = usage.report(0, 3600000, 7200000);
   expect(report.snapshots[0]).toMatchObject({ kind: "project", count: 1, heldMs: 3600000 });
   expect(report.total.amount).toBeCloseTo(0.16 / 730, 9);
-  expect(usage.report(Date.now()+1000, Date.now()+2000, Date.now()+3000).snapshots).toHaveLength(0);
+  expect(usage.report(Date.now() + 1000, Date.now() + 2000, Date.now() + 3000).snapshots).toHaveLength(0);
   main.close();
 });
 
@@ -80,7 +80,15 @@ test("Amp credits and external list price are distinct", () => {
     parseAmpUsage(
       "Cost: $0.02\nInput tokens: 1,234 (100 cache reads)\nOutput tokens: 21\nRequests: 4\nAn estimated token list price of $0.15.\n## Models\n| Example | 4 | 1,234 | 21 | $0.02 |",
     ),
-  ).toEqual({ input: 1234, output: 21, requests: 4, credits: 0.02, listPrice: 0.15, models: ["Example"] });
+  ).toEqual({
+    input: 1234,
+    output: 21,
+    requests: 4,
+    credits: 0.02,
+    listPrice: 0.15,
+    models: ["Example"],
+    breakdown: [{ model: "Example", requests: 4, input: 1234, output: 21 }],
+  });
   expect(() => parseAmpUsage("Sign in")).toThrow();
 });
 
@@ -91,6 +99,39 @@ const spawn = {
   ORB_TOKEN: "first-fake-credential",
   ORB_IMAGE: "us-central1-docker.pkg.dev/amp-prod-0/amp-orb/amp-orb:latest",
 };
+
+test("a spent budget stops new machines and wakes but allows reconnect, pause and delete", async () => {
+  const vm = { id: "owned", status: "sleeping", metadata: { controller: "vmbridge-amp", amp_orb: orb, size: spawn.ORB_TYPE } };
+  let listed = false;
+  const changes: string[] = [];
+  globalThis.fetch = (async (url, init) => {
+    if (init?.method === "GET") return Response.json({ data: listed ? [vm] : [] });
+    changes.push(new URL(String(url)).pathname);
+    return Response.json({ pid: 1, status: "sleeping" });
+  }) as typeof fetch;
+  const job = (op: string) => dispatchAmp("fixture", { ...spawn, ORB_OPERATION: op }, "small", db, false, () => true);
+  await expect(job("spawn")).rejects.toThrow("budget");
+  listed = true;
+  await expect(job("spawn")).rejects.toThrow("budget");
+  vm.status = "running";
+  await job("spawn");
+  await job("pause");
+  await job("delete");
+  expect(changes).toEqual(["/v1/instances/owned/exec", "/v1/instances/owned/sleep", "/v1/instances/owned"]);
+  expect(db.report(false).timings?.map((t) => t.operation)).toContain("Paused");
+});
+
+test("retention excludes recovery copies and keeps newest projects at the storage limit", () => {
+  for (const [i, name] of ["older", "recent", "manual"].entries()) {
+    db.run("INSERT INTO copies VALUES(?,?,'orb','vm',NULL,'ready',1073741824,NULL)", name, i === 2 ? "recovery" : "project");
+    db.run("UPDATE copies SET snapshot=? WHERE name=?", name, name);
+    db.run("UPDATE storage SET at=? WHERE name=?", i * 86400000, name);
+  }
+  const policy = { count: 0, days: 0, usd: 0 };
+  expect(expiredProjects(db, policy)).toEqual([]);
+  for (const limit of [{ count: 1 }, { days: 2 }, { usd: 0.08 }])
+    expect(expiredProjects(db, { ...policy, ...limit }, 2 * 86400000).map((r) => r.name)).toEqual(["older"]);
+});
 
 test("delete retries survive restart but never follow a reused orb ID or a new spawn", async () => {
   const vm = { id: "old", status: "running", metadata: { controller: "vmbridge-amp", amp_orb: orb, size: spawn.ORB_TYPE } };

@@ -587,6 +587,35 @@ function MakeRoom({ selected }: { selected: string | null }) {
 const noSandboxes: CapySandbox[] = [];
 const noOrbs: AmpOrb[] = [];
 
+export function useAmpInventory(hasKey?: boolean) {
+  const [inventory, setInventory] = useState<{ rows: AmpOrb[]; stale: boolean } | null>(null);
+  useEffect(() => {
+    if (!hasKey) return setInventory(null);
+    let active = true;
+    let pending = false;
+    const refresh = async () => {
+      if (document.hidden || pending) return;
+      pending = true;
+      try {
+        const rows = await api<AmpOrb[]>("/amp");
+        if (active) setInventory({ rows, stale: false });
+      } catch {
+        if (active) setInventory((last) => ({ rows: last?.rows ?? noOrbs, stale: true }));
+      } finally {
+        pending = false;
+      }
+    };
+    void refresh();
+    const timer = setInterval(refresh, 15_000);
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      active = false;
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", refresh);
+    };
+  }, [hasKey]);
+  return inventory;
+}
 export function Canvas({
   overview,
   traffic,
@@ -617,35 +646,10 @@ export function Canvas({
   // A deleted VM's card stays while it shrinks away.
   const fleet = useList(overview.vms, (entry) => entry.id, 260);
   const capy = useList(overview.capy?.sandboxes ?? noSandboxes, (entry) => entry.id, 260);
-  const [inventory, setInventory] = useState<{ rows: AmpOrb[]; stale: boolean } | null>(null);
-  const hasKey = overview.amp?.hasKey;
-  useEffect(() => {
-    if (!hasKey) return setInventory(null);
-    let active = true;
-    let pending = false;
-    const refresh = async () => {
-      if (document.hidden || pending) return;
-      pending = true;
-      try {
-        const rows = await api<AmpOrb[]>("/amp");
-        if (active) setInventory({ rows, stale: false });
-      } catch {
-        if (active) setInventory((last) => ({ rows: last?.rows ?? noOrbs, stale: true }));
-      } finally {
-        pending = false;
-      }
-    };
-    void refresh();
-    const timer = setInterval(refresh, 15_000);
-    document.addEventListener("visibilitychange", refresh);
-    return () => {
-      active = false;
-      clearInterval(timer);
-      document.removeEventListener("visibilitychange", refresh);
-    };
-  }, [hasKey]);
+  const inventory = useAmpInventory(overview.amp?.hasKey);
   const orbs = useList(inventory?.rows ?? noOrbs, (entry) => entry.id, 260);
   const [settled, setSettled] = useState(false);
+
   useEffect(() => {
     const timer = setTimeout(() => setSettled(true), 900);
     return () => clearTimeout(timer);
@@ -695,7 +699,7 @@ export function Canvas({
     if (hasAmp && overview.amp) {
       const { state } = overview.amp;
       cards.push({ id: "amp", type: "amp-source", data: { state, index: cards.length, stale } });
-      wires.push({ id: "edge-amp", source: "amp", target: "bridge", type: "flow", data: { flowing: false, live: state === "connected" } });
+      wires.push({ id: "edge-amp", source: "amp", target: "bridge", type: "flow", data: { ...flow(event => !!event.ampId), live: state === "connected" } });
     }
     cards.push({ id: "bridge", type: "bridge", data: { overview, hasAmp } });
     if (!fleet.length && !capy.length && !orbs.length) {
@@ -737,7 +741,7 @@ export function Canvas({
       const id = `amp-${orb.id}`;
       const live = !stale && orb.status === "running";
       cards.push({ id, type: "amp", data: { orb, index: vms.length + capy.length + index, leaving, stale } });
-      if (!leaving) wires.push({ id: `edge-${id}`, source: "bridge", target: id, type: "flow", data: { flowing: false, live }, zIndex: live ? -2 : -3 });
+      if (!leaving) wires.push({ id: `edge-${id}`, source: "bridge", target: id, type: "flow", data: { ...flow(event => event.ampId === orb.id), live }, zIndex: live ? -2 : -3 });
     });
     return { cards, wires };
   }, [overview, fleet, capy, orbs, inventory, traffic, flowClock, selected]);

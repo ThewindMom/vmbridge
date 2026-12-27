@@ -20,7 +20,8 @@ export async function backup(file = `vmbridge-backup-${new Date().toISOString().
     const folder = mkdtempSync(join(dataDir(), "backup-"));
     try {
       writeFileSync(join(folder, "encryption.key"), backupInto(folder, dataDir()), { mode: 0o600 });
-      const tar = Bun.spawn(["tar", "-czf", "-", "-C", folder, basename(databasePath()), "encryption.key"], { stdin: "ignore", stdout: out, stderr: "pipe", env: childEnv() });
+      const journal = existsSync(join(folder,"amp.sqlite")) ? ["amp.sqlite"] : [];
+      const tar = Bun.spawn(["tar", "-czf", "-", "-C", folder, basename(databasePath()), "encryption.key", ...journal], { stdin: "ignore", stdout: out, stderr: "pipe", env: childEnv() });
       const [problem, code] = await Promise.all([new Response(tar.stderr).text(), tar.exited]);
       if (code !== 0) throw new Error(`The backup could not be written: ${problem.trim() || `tar ended with code ${code}`}`);
     } finally {

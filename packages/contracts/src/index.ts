@@ -319,6 +319,9 @@ export interface CloudflareInfo {
 }
 
 export interface AmpOrb {
+  month?: Estimate;
+  review?: string;
+  title?: string;
   id: string;
   orb: string;
   status: string;
@@ -329,13 +332,19 @@ export interface AmpOrb {
 
 export type AmpState = "off" | "connecting" | "connected" | "failed";
 
+export type AmpRetention = { days: number; count: number; usd: number };
+export type AmpHealth = { balance: number; limit: number; used: number; pastDue: boolean };
+export type AmpMetrics = { label: string; last: number; peak: number; limit: number; at: number }[];
+
 export interface AmpLifecycle {
+  retention?: AmpRetention;
+  timings?: { operation: string; count: number; ms: number }[];
   snapshots: boolean;
   checked: number | null;
   failed: boolean;
   review: { orb: string; id: string; reason: string }[];
   events: { at: number; orb: string; id: string; action: string }[];
-  copies: { name: string; kind: string; orb: string; status: string; bytes: number | null }[];
+  copies: { name: string; kind: string; orb: string; status: string; bytes: number | null; armed?: number }[];
 }
 
 export interface AmpSizes {
@@ -1271,6 +1280,9 @@ export interface AgentActivity {
 }
 
 export interface AmpModelUsage {
+  repo?: string;
+  title?: string;
+  breakdown?: { model: string; requests: number; input: number; output: number }[];
   requests: number;
   input: number;
   output: number;
@@ -1282,7 +1294,7 @@ export interface AmpModelUsage {
 export interface AmpCharges {
   from: string;
   to: string;
-  instances: { id: string; amount: number; minutes: number }[];
+  instances: { id: string; amount: number; minutes: number; difference?: number }[];
   snapshots: number;
 }
 
@@ -1313,6 +1325,7 @@ export interface TrafficEvent {
   vmName?: string;
   /** Capy asked for this, for its sandbox with this ID. */
   capyId?: string;
+  ampId?: string;
   provider?: ProviderId;
   status?: "ok" | "error";
   /** Why it failed, or why a device's connection ended. */

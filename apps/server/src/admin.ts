@@ -37,7 +37,7 @@ import { testAddress } from "./connection-test.ts";
 import { connectedGitHubRepos, fetchGitHubAccount, fetchRepoFile, githubOwner, githubOwners, githubTokenFor, GitHubRejected, saveGitHubOwner, type PullRequests } from "./github.ts";
 import { type CapyControl, capyProviders, dockTokenSecret, isDockToken } from "./capy.ts";
 import type { AmpConnector } from "./bun/amp.ts";
-import { ampCatalog, ampCharges, ampSizes, listAmp } from "./amp.ts";
+import { ampCatalog, ampCharges, ampSizes, ampHealth, ampMetrics, reviewAmp, reconcileAmp, listAmp } from "./amp.ts";
 import type { Clients } from "./auth/clients.ts";
 import { FolderNotListed, message, providerValues, type Fleet, type Notice } from "./fleet.ts";
 import type { Hub } from "./gateway/hub.ts";
@@ -345,7 +345,12 @@ export class Admin {
       if (thread !== null) {
         if (!db.intervals(from, to, Date.now()).some((row) => row.amp?.threadId === thread)) throw new BadRequest("Unknown Amp thread for this period.");
         try {
-          return json(await this.deps.amp.modelUsage(thread, from, to));
+          const result = await this.deps.amp.modelUsage(thread, from, to);
+          if (!result) return json({ error: "Amp couldn’t find this thread. Its VM charges are still included." }, 404);
+          const orb = `amp-${thread.slice(2)}`;
+          if (result.title)
+            db.run("INSERT INTO attribution(orb,title) VALUES(?,?) ON CONFLICT(orb) DO UPDATE SET title=excluded.title", orb, result.title);
+          return json({ ...result, repo: db.one<{ repo: string }>("SELECT repo FROM attribution WHERE orb=?", orb)?.repo });
         } catch {
           throw new BadRequest("Amp usage unavailable. Check CLI sign-in and thread access, then try again.");
         }
@@ -353,7 +358,15 @@ export class Admin {
       const key = secrets.get("provider.agent37.apiKey");
       if (!key) throw new BadRequest("Connect Agent37 to see settled charges.");
       try {
-        return json(await ampCharges(key, db, from, to));
+        const charges = await ampCharges(key, db, from, to);
+        // Agent37 always settles whole UTC dates, even for a local-time dashboard range.
+        const report = this.deps.usage.report(Date.parse(charges.from), Date.parse(charges.to) + 86400000);
+        const estimates = new Map(report.vms.map(vm => [vm.vmId, vm.estimate]));
+        for (const row of charges.instances) {
+          const estimate = estimates.get(`amp:${row.id}`);
+          if (estimate && !estimate.partial) row.difference = row.amount - estimate.amount;
+        }
+        return json(charges);
       } catch {
         throw new BadRequest("Agent37 charges are unavailable right now.");
       }
@@ -363,7 +376,9 @@ export class Admin {
       const report = this.deps.usage.report(from, to);
       const titles = new Map(store.vms().flatMap((vm) => hub.vmThreads(vm.id).map((thread) => [thread.id, str(thread.title)])));
       // microsandbox's listed prices are its Shared tier's, not those of new VMs on the Performance one.
-      const added = settings.get("providers").filter((provider) => provider !== "microsandbox" || settings.get("providerOptions").microsandbox?.computeType !== "performance");
+      const added = settings
+        .get("providers")
+        .filter((provider) => provider !== "microsandbox" || settings.get("providerOptions").microsandbox?.computeType !== "performance");
       return json({
         ...report,
         threads: report.threads.map((thread) => ({ ...thread, title: titles.get(thread.threadId) ?? null })),
@@ -376,7 +391,8 @@ export class Admin {
       let monthlyUsd = current.monthlyUsd;
       if (input.monthlyUsd !== undefined) {
         monthlyUsd = input.monthlyUsd === null ? null : Number(input.monthlyUsd);
-        if (monthlyUsd !== null && !(Number.isFinite(monthlyUsd) && monthlyUsd > 0 && monthlyUsd <= 1_000_000)) throw new BadRequest("Enter a budget above $0, or leave it empty for none.");
+        if (monthlyUsd !== null && !(Number.isFinite(monthlyUsd) && monthlyUsd > 0 && monthlyUsd <= 1_000_000))
+          throw new BadRequest("Enter a budget above $0, or leave it empty for none.");
       }
       if (input.stopAtLimit !== undefined && typeof input.stopAtLimit !== "boolean") throw new BadRequest("Say whether to stop at the budget.");
       settings.set("budget", { monthlyUsd, stopAtLimit: input.stopAtLimit ?? current.stopAtLimit });
@@ -443,19 +459,79 @@ export class Admin {
         if (auth.short) throw new BadRequest(`Your password has fewer than ${publicMinLength} characters. Choose a longer one under Password first.`);
       }
       const changed = await this.deps.network.change(id, input);
-      if (changed && id === "cloudflare" && (input.token === null || input.token)) note(input.token ? "secret-changed" : "secret-removed", "Cloudflare Tunnel token");
+      if (changed && id === "cloudflare" && (input.token === null || input.token))
+        note(input.token ? "secret-changed" : "secret-removed", "Cloudflare Tunnel token");
       return changed ? json(changed) : json({ error: "Not found." }, 404);
     }
 
+    if (path === "/amp/repo" && method === "PUT" && this.deps.usage.amp) {
+      const { thread, repo } = await body(request);
+      if (
+        typeof thread !== "string" ||
+        !/^T-[a-f\d-]{36}$/i.test(thread) ||
+        typeof repo !== "string" ||
+        (repo && !/^[\w.-]{1,100}\/[\w.-]{1,100}$/.test(repo))
+      )
+        throw new BadRequest("Enter owner/repository or leave it blank.");
+      const db = this.deps.usage.amp;
+      const orb = `amp-${thread.slice(2)}`;
+      if (!db.one("SELECT 1 FROM meter WHERE orb IN (?,?)", orb, `${orb}-tools`)) throw new BadRequest("Unknown Amp thread.");
+      db.transaction(() => {
+        for (const name of [orb, `${orb}-tools`])
+          db.run("INSERT INTO attribution(orb,repo) VALUES(?,?) ON CONFLICT(orb) DO UPDATE SET repo=excluded.repo", name, repo || null);
+      });
+      return json({ ok: true });
+    }
+    if ((path === "/amp/health" || path === "/amp/metrics") && method === "GET" && this.deps.amp) {
+      const key = secrets.get("provider.agent37.apiKey");
+      if (!key) throw new BadRequest("Connect Agent37 first.");
+      return json(path === "/amp/health" ? await ampHealth(key) : await ampMetrics(key, new URL(request.url).searchParams.get("id") ?? ""));
+    }
     if (path === "/amp/lifecycle" && this.deps.amp) {
       const { amp } = this.deps;
+      const db = this.deps.usage.amp;
       if (method === "PUT") {
-        const { snapshots } = await body(request);
+        const { snapshots, days, count, usd } = await body(request);
+        if (db && days !== undefined) {
+          if (
+            !Number.isSafeInteger(days) ||
+            !Number.isSafeInteger(count) ||
+            typeof usd !== "number" ||
+            !Number.isFinite(usd) ||
+            Number(days) < 0 ||
+            Number(count) < 0 ||
+            usd < 0
+          )
+            throw new BadRequest("Use nonnegative limits.");
+          db.run("INSERT OR REPLACE INTO retention VALUES(1,?,?,?)", Number(days), Number(count), usd);
+          return json(db.report(settings.get("ampSnapshots")));
+        }
         if (typeof snapshots !== "boolean") throw new BadRequest("Choose whether to save project snapshots.");
         settings.set("ampSnapshots", snapshots);
       }
       if (method === "POST") {
-        const id = text((await body(request)).id, "Instance ID");
+        const input = await body(request);
+        const op = input.operation;
+        if (db && (op === "restore" || op === "cancel")) {
+          const name = text(input.name, "Recovery copy");
+          const copy = db.one<{ orb: string; status: string }>("SELECT orb,status FROM copies WHERE name=? AND kind='recovery'", name);
+          if (!copy) throw new BadRequest("Unknown recovery copy.");
+          await db.exclusive(copy.orb, async () => {
+            if (op === "cancel") db.run("DELETE FROM restore WHERE name=?", name);
+            else if (copy.status === "ready") db.run("INSERT OR REPLACE INTO restore VALUES(?,?)", copy.orb, name);
+            else throw new BadRequest("Wait for a ready copy.");
+          });
+          return json(db.report(settings.get("ampSnapshots")));
+        }
+        if (db && (op === "retry" || op === "adopt" || op === "forget" || op === "scan")) {
+          const key = secrets.get("provider.agent37.apiKey");
+          if (!key) throw new BadRequest("Connect Agent37 first.");
+          if (op === "scan") await reconcileAmp(key, db);
+          else await reviewAmp(key, db, text(input.id, "Instance ID"), op);
+          return json(db.report(settings.get("ampSnapshots")));
+        }
+        if (op !== undefined) throw new BadRequest("Unknown operation.");
+        const id = text(input.id, "Instance ID");
         if (!/^[a-z0-9]+$/i.test(id)) throw new BadRequest("Choose an Amp instance.");
         return json(await amp.lifecycle(settings.get("ampSnapshots"), { id }));
       }
@@ -485,7 +561,20 @@ export class Admin {
       }
       const key = secrets.get("provider.agent37.apiKey");
       if (!key) throw new BadRequest("Save an Agent37 key in Providers first.");
-      if (method === "GET") return json(await listAmp(key));
+      if (method === "GET") {
+        const rows = await listAmp(key);
+        const month = this.deps.budget.vms();
+        const db = this.deps.usage.amp;
+        const review = db?.report(false).review;
+        return json(
+          rows.map((vm) => ({
+            ...vm,
+            month: month.get(`amp:${vm.id}`),
+            review: review?.find((r) => r.id === vm.id)?.reason,
+            title: db?.one<{ title: string }>("SELECT title FROM attribution WHERE orb=?", vm.orb.replace(/-tools$/, ""))?.title,
+          })),
+        );
+      }
       if (method === "POST") {
         const token = text((await body(request)).token, "The provider token").trim();
         if (!/^aop_live_\S+$/.test(token)) throw new BadRequest("Enter the whole Amp orb provider token, starting with aop_live_.");

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import type { AmpLifecycle, AmpOrb, AmpSizes, AmpState } from "@vmbridge/contracts";
+import type { AmpHealth, AmpLifecycle, AmpOrb, AmpSizes, AmpState } from "@vmbridge/contracts";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { hoursPerMonth } from "@/lib/vm-status";
 import { Badge } from "@/components/ui/badge";
@@ -137,6 +137,7 @@ function SizePicker() {
 }
 
 function Orbs() {
+  const [health, setHealth] = useState<AmpHealth | null>();
   const [rows, setRows] = useState<AmpOrb[] | null>(null);
   const [report, setReport] = useState<AmpLifecycle | null>();
   const action = useAction();
@@ -148,6 +149,10 @@ function Orbs() {
   const [revision, refresh] = useState(0);
   useEffect(() => {
     let active = true;
+    void api<AmpHealth>("/amp/health").then(
+      (data) => active && setHealth(data),
+      () => active && setHealth(null),
+    );
     void api<AmpOrb[]>("/amp").then(
       (next) => {
         if (active) setRows(next);
@@ -188,6 +193,14 @@ function Orbs() {
           </Button>
         }
       >
+        {health ? (
+          <p className="text-sm tabular-nums">
+            Agent37 balance: {dollars.format(health.balance)} · {health.used} of {health.limit} GB RAM in use across the account
+            {health.pastDue && " · Payment overdue"}
+          </p>
+        ) : (
+          health === null && <FieldError>Account capacity unavailable.</FieldError>
+        )}
         {error ? (
           <FieldError>Couldn’t load orbs. Check your Agent37 connection and refresh.</FieldError>
         ) : !rows ? (
@@ -214,7 +227,7 @@ function Orbs() {
                       onConfirm={() => change("POST", { id })}
                     >
                       Agent37 stores the entire filesystem, including credentials and ignored files, for $0.08 per GB per month until you delete the
-                      template. Restore it manually in Agent37.
+                      template. You can select it for the next fresh instance of this orb.
                     </ConfirmButton>
                   )}
                 </ItemContent>
@@ -226,9 +239,7 @@ function Orbs() {
                 </div>
               </Item>
             ))}
-            <p className="text-sm text-muted-foreground">
-              Estimated at Agent37’s standard rates. Sleeping, stopped and waking orbs only pay for disk.
-            </p>
+            <p className="text-sm text-muted-foreground">Estimated at Agent37’s standard rates. Sleeping, stopped and waking orbs only pay for disk.</p>
           </>
         )}
         {action.error && <FieldError>{action.error}</FieldError>}
@@ -238,9 +249,17 @@ function Orbs() {
           <Section title="Lifecycle" actions={<Badge variant="secondary">{report.review.length} to review</Badge>}>
             {report.failed && <FieldError>Last check failed. The records below may be out of date.</FieldError>}
             <p className="text-sm text-muted-foreground">
-              {report.checked ? `Last checked ${new Date(report.checked).toLocaleString()}.` : "No inventory check yet."} The connector checks every
-              two minutes. It only retries deletions requested by Amp.
+              {report.checked ? `Last checked ${new Date(report.checked).toLocaleString()}.` : "No inventory check yet."} The connector checks every two
+              minutes. It only retries deletions requested by Amp.
             </p>
+            <Button variant="outline" className="self-start" size="sm" disabled={action.busy} onClick={() => change("POST", { operation: "scan" })}>
+              Run lifecycle check
+            </Button>
+            {report.timings?.map((t) => (
+              <p className="text-xs tabular-nums" key={t.operation}>
+                {t.operation} · {t.ms} ms average across {t.count} operations
+              </p>
+            ))}
             {report.review.map(({ id, orb, reason }) => (
               <Item key={id} variant="outline">
                 <ItemContent className="min-w-0">
@@ -249,6 +268,31 @@ function Orbs() {
                     {orb} · {id}
                   </p>
                 </ItemContent>
+                {reason === "Missing from Agent37" ? (
+                  <ConfirmButton
+                    label="Forget"
+                    title="Forget missing machine?"
+                    disabled={action.busy}
+                    onConfirm={() => change("POST", { operation: "forget", id })}
+                  >
+                    Keep usage history and remove only the missing local record for {id}.
+                  </ConfirmButton>
+                ) : reason === "No local dispatch record" ? (
+                  <ConfirmButton label="Adopt" title="Track this orb?" disabled={action.busy} onConfirm={() => change("POST", { operation: "adopt", id })}>
+                    Track {id} locally after checking its Amp ownership again.
+                  </ConfirmButton>
+                ) : (
+                  reason.startsWith("Delete ") && (
+                    <ConfirmButton
+                      label="Retry delete"
+                      title="Retry Amp deletion?"
+                      disabled={action.busy}
+                      onConfirm={() => change("POST", { operation: "retry", id })}
+                    >
+                      This retries permanent deletion of {id} only if Amp still requests it.
+                    </ConfirmButton>
+                  )
+                )}
               </Item>
             ))}
             {!!report.events.length && (
@@ -273,8 +317,8 @@ function Orbs() {
           </Section>
           <Section title="Project snapshots" actions={<Badge variant="secondary">{report.snapshots ? "On" : "Off"}</Badge>}>
             <p className="text-sm text-muted-foreground">
-              Reuse prepared files for new orbs of the same size when Amp requests a snapshot. Agent37 charges $0.08 per GB per month until you delete
-              each copy.
+              Reuse prepared files for new orbs of the same size when Amp requests a snapshot. Agent37 charges $0.08 per GB per month until you delete each
+              copy.
             </p>
             {report.snapshots ? (
               <Button className="self-start" size="sm" variant="outline" disabled={action.busy} onClick={() => change("PUT", { snapshots: false })}>
@@ -288,19 +332,60 @@ function Orbs() {
                 disabled={action.busy}
                 onConfirm={() => change("PUT", { snapshots: true })}
               >
-                Each snapshot includes the whole disk, including setup credentials. Other threads using this project snapshot can read those files.
-                Turning this off leaves stored copies billable.
+                Each snapshot includes the whole disk, including setup credentials. Other threads using this project snapshot can read those files. Turning
+                this off leaves stored copies billable.
               </ConfirmButton>
+            )}
+            {report.retention && (
+              <details className="text-sm">
+                <summary className="cursor-pointer font-medium">
+                  Automatic cleanup · {Object.values(report.retention).some(Boolean) ? "On" : "Off"}
+                </summary>
+                <p className="my-3 text-muted-foreground">
+                  Keep the newest project snapshots within all limits. Zero disables a limit. Recovery copies are never removed automatically.
+                </p>
+                <form
+                  key={JSON.stringify(report.retention)}
+                  className="flex flex-wrap items-end gap-3"
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    const data = new FormData(event.currentTarget);
+                    if (window.confirm("Save limits? The next check permanently deletes project snapshots over these limits."))
+                      change("PUT", { days: Number(data.get("days")), count: Number(data.get("count")), usd: Number(data.get("usd")) });
+                  }}
+                >
+                  {(["days", "count", "usd"] as const).map((key, i) => (
+                    <label className="w-32 text-xs" key={key}>
+                      {["Max age (days)", "Max copies", "Max USD/month"][i]}
+                      <Input
+                        className="mt-1"
+                        name={key}
+                        required
+                        type="number"
+                        min="0"
+                        step={key === "usd" ? "0.01" : "1"}
+                        defaultValue={report.retention![key]}
+                      />
+                    </label>
+                  ))}
+                  <Button disabled={action.busy}>Save limits</Button>
+                </form>
+              </details>
             )}
             {report.copies.length > 0 && (
               <div className="divide-y text-sm">
                 <h3 className="pb-2 font-medium">Stored copies</h3>
-                {report.copies.map(({ name, kind, orb, status, bytes }) => (
+                {report.copies.map(({ name, kind, orb, status, bytes, armed }) => (
                   <div key={name} className="flex flex-wrap items-center gap-2 py-3">
                     <div className="min-w-48 flex-1 break-all">
                       <p className="capitalize">
                         {kind} · {status}
-                        {bytes !== null && <span className="normal-case"> · {(bytes / 2 ** 30).toFixed(2)} GB</span>}
+                        {bytes !== null && (
+                          <span className="normal-case">
+                            {" "}
+                            · {(bytes / 2 ** 30).toFixed(2)} GB · {dollars.format((bytes / 2 ** 30) * 0.08)}/mo
+                          </span>
+                        )}
                       </p>
                       <p className="text-xs text-muted-foreground">
                         {orb}
@@ -308,10 +393,28 @@ function Orbs() {
                         {name}
                       </p>
                     </div>
+                    {armed ? (
+                      <Button variant="outline" disabled={action.busy} onClick={() => change("POST", { operation: "cancel", name })}>
+                        Cancel recovery
+                      </Button>
+                    ) : (
+                      kind === "recovery" &&
+                      status === "ready" && (
+                        <ConfirmButton
+                          label="Restore on next creation"
+                          title="Use this filesystem?"
+                          disabled={action.busy}
+                          onConfirm={() => change("POST", { operation: "restore", name })}
+                        >
+                          Only a new instance with the same orb ID will use this copy, including stored credentials. This replaces any previous selection.
+                          Waking an existing instance won’t restore it.
+                        </ConfirmButton>
+                      )
+                    )}
                     <ConfirmButton
                       label="Remove"
                       title={`Remove this ${kind} copy?`}
-                      disabled={action.busy || status === "unexpected template"}
+                      disabled={action.busy || !!armed || status === "unexpected template"}
                       onConfirm={() => change("DELETE", { name })}
                     >
                       This permanently removes the Agent37 template {name}. Existing machines keep their files.

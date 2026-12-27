@@ -50,6 +50,9 @@ export function BudgetSection({ budget: live }: { budget: BudgetStatus }) {
   const save = (body: { monthlyUsd?: number | null; stopAtLimit?: boolean }) =>
     action.run(async () => setBudget(await api<BudgetStatus>("/budget", { method: "PUT", body })));
   const percent = Math.min(100, share(budget) * 100);
+  const start = new Date(budget.monthStart);
+  const monthMs = new Date(start.getFullYear(),start.getMonth()+1,1).getTime()-budget.monthStart;
+  const elapsed = Date.now()-budget.monthStart;
 
   return (
     <Section title="Budget">
@@ -63,6 +66,7 @@ export function BudgetSection({ budget: live }: { budget: BudgetStatus }) {
             <Rolling>{money(budget.spent)}</Rolling>
             {budget.monthlyUsd !== null && <span className="text-base font-normal text-muted-foreground"> of {money({ amount: budget.monthlyUsd, partial: false })}</span>}
           </span>
+          {elapsed >= 86400000 && elapsed < monthMs && <p className="text-xs text-muted-foreground">At this month’s average daily spend: {money({...budget.spent,amount:budget.spent.amount*monthMs/elapsed})} by month end.</p>}
           {budget.monthlyUsd !== null && (
             <div className="h-1.5 overflow-hidden rounded-full bg-muted">
               <div
@@ -98,7 +102,7 @@ export function BudgetSection({ budget: live }: { budget: BudgetStatus }) {
         <div className="flex items-center justify-between gap-4">
           <label htmlFor="budget-stop" className="flex flex-col gap-0.5 text-sm">
             Pause new VMs and wakes at the budget
-            <span className="text-xs text-muted-foreground">VMs already running keep running. Nothing is deleted.</span>
+            <span className="text-xs text-muted-foreground">Includes Amp starts and wakes. Running VMs stay on. Pauses and deletions still work.</span>
           </label>
           <Switch
             id="budget-stop"

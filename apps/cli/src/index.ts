@@ -35,6 +35,7 @@ Usage:
   vmbridge menubar                                     Add VM Bridge to the menu bar (macOS)
   vmbridge mcp                                         Serve the VM preparation tool over stdio
   vmbridge amp [sizes|list|dispatch]                   Run an Amp orb provider on Agent37, list sizes or orbs, or handle one job
+  vmbridge amp restore-history <path/to/amp.sqlite>    Import missing closed Amp history without restoring machines or pending jobs
   vmbridge links [allow|remove <device>]                List or change who can approve T3 environment links
   vmbridge links prepare [provider] <thread-id> [--create]  Reserve a VM for an active run. Creation may incur charges.
     For an outside T3 thread add --from <environment-id> --project <project-id> --run <run-id>.

@@ -5,6 +5,7 @@ const isRequest = ({ kind }: TrafficEvent) => kind === "rpc" || kind === "http";
 export const logFilters = {
   /** What happened to VMs, without the requests, which would bury it. */
   vms: { label: "VMs", match: (event) => !isRequest(event) },
+  amp: { label: "Amp", match: (event) => !!event.ampId || event.operation.startsWith("Amp connector ") },
   all: { label: "All", match: () => true },
   errors: { label: "Errors", match: (event) => event.status === "error" },
 } satisfies Record<string, { label: string; match: (event: TrafficEvent) => boolean }>;
