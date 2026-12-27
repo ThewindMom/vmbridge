@@ -2,8 +2,8 @@
 # install.sh, `vmbridge update` and `vmbridge menubar` download from it and check against SHA256SUMS.
 #
 # To release what is on main, press "Run workflow" on this workflow's page under
-# Actions, or run `gh workflow run release.yml`. Once checks pass, the patch
-# version in package.json goes up by one (1.1.14 -> 1.1.15), a
+# Actions, or run `gh workflow run release.yml`. Once checks pass, the Amp
+# revision in package.json goes up by one (1.1.66-amp.1 -> 1.1.66-amp.2), a
 # "chore: release X.Y.Z" commit and a vX.Y.Z tag are pushed to main, and that tag
 # is built and published in this same run. Pushing a v* tag by hand still releases
 # that tag as is, but `vmbridge update` refuses it: it only installs what this
@@ -76,8 +76,8 @@ jobs:
             exit 0
           fi
           old=$(jq -r .version package.json)
-          IFS=. read -r major minor patch <<< "$old"
-          new="$major.$minor.$((patch + 1))"
+          [[ "$old" =~ ^[0-9]+\.[0-9]+\.[0-9]+-amp\.[0-9]+$ ]] || exit 1
+          new="${old%.*}.$((${old##*.} + 1))"
           old_re=${old//./\\.}
           sed -i "s/\"version\": \"$old_re\"/\"version\": \"$new\"/" package.json
           # The landing page shows the current version in its terminal demos.

@@ -60,7 +60,7 @@ export { copyPath, noRoomForCopy, restoreCopy } from "./bun/backups.ts";
 export { inspectDatabase, openDatabase } from "./bun/sqlite.ts";
 export { EncryptionKeyError } from "./encryption.ts";
 export { githubHeaders } from "./github.ts";
-export { checksumFor, isNewer, latestVersion, releaseRepo } from "./release.ts";
+export { checksumFor, newerAmpVersion, latestVersion, releaseRepo } from "./release.ts";
 export { tokenExchange } from "./gateway/http.ts";
 export { Settings } from "./settings.ts";
 
@@ -269,6 +269,7 @@ async function serveBridge(options: StartOptions, publicUrl: string | null, dir:
   const release = releaseCheck(settings, version, () => fleet.emit("changed"));
   const update = {
     available: release.available,
+    upstream: release.upstream,
     check: compiled ? release.refresh : null,
     how: options.installUpdate ? ("dashboard" as const) : ("command" as const),
     install: options.installUpdate ?? null,

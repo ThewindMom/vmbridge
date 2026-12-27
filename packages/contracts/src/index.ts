@@ -1025,7 +1025,7 @@ export interface BridgeUpdate {
 }
 
 export interface Overview {
-  bridge: { id: string; version: string; startedAt: number; update: BridgeUpdate | null };
+  bridge: { id: string; version: string; startedAt: number; update: BridgeUpdate | null; upstream?: string | null };
   setup: Setup;
   /** Added providers, in the order they were added. */
   providers: ProviderInfo[];

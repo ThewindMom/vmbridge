@@ -101,7 +101,7 @@ export interface AdminDeps {
   /** Where the dashboard password is set instead of the dashboard, such as a Worker's secret. Null when it can be changed here. */
   passwordSource: string | null;
   /** A newer VM Bridge release, or null, how this runtime moves to it, and the install the Update button runs, if it has one. */
-  update: { available: () => string | null; check: (() => Promise<void>) | null; how: BridgeUpdate["how"]; install: (() => Promise<void>) | null };
+  update: { available: () => string | null; upstream: () => string | null; check: (() => Promise<void>) | null; how: BridgeUpdate["how"]; install: (() => Promise<void>) | null };
   settings: Settings;
   secrets: Secrets;
   store: Store;
@@ -1435,7 +1435,7 @@ export class Admin {
         };
       });
     return {
-      bridge: { id: settings.get("bridgeId"), version: this.deps.version, startedAt: this.deps.startedAt, update: this.availableUpdate() },
+      bridge: { id: settings.get("bridgeId"), version: this.deps.version, startedAt: this.deps.startedAt, update: this.availableUpdate(), upstream: this.deps.update.upstream() },
       setup: {
         provider: Boolean(defaultProvider),
         github: secrets.has("github.token") || secrets.has("github.owners") || fleet.githubApps.active,

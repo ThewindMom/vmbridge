@@ -5,7 +5,7 @@ import { join } from "node:path";
 import type { Overview } from "@vmbridge/contracts";
 import { openDatabase } from "../src/bun/sqlite.ts";
 import { dashboardKey, databasePath, start, type StartOptions } from "../src/index.ts";
-import { releaseCheck, releaseCheckMs } from "../src/release.ts";
+import { channelCheck as releaseCheck, releaseCheck as bothChannels, releaseCheckMs } from "../src/release.ts";
 import { Settings } from "../src/settings.ts";
 
 const password = "update test password";
@@ -16,13 +16,14 @@ afterEach(async () => {
 });
 
 /** A bridge whose last release check found 99.0.0, with a logged-in dashboard. */
-async function bridgeWithRelease(options: Pick<StartOptions, "installUpdate">) {
+async function bridgeWithRelease(options: Pick<StartOptions, "installUpdate">, fork = true) {
   const dir = mkdtempSync(join(tmpdir(), "vmbridge-update-"));
   const keys = dashboardKey(dir);
   await keys.set(password);
   keys.close();
   const db = openDatabase(databasePath(dir));
   new Settings(db).set("latestRelease", { version: "99.0.0", checkedAt: Date.now() });
+  if (fork) new Settings(db).set("latestAmpRelease", { version: "99.0.0-amp.1", checkedAt: Date.now() });
   db.close();
   const bridge = await start({ dir, host: "127.0.0.1", port: 0, ...options });
   cleanups.push(async () => {
@@ -48,7 +49,7 @@ test("the Update button installs once at a time, and shows why an install failed
       return new Promise((_, reject) => (fail = reject));
     },
   });
-  expect(await dashboard.update()).toEqual({ version: "99.0.0", how: "dashboard", installing: false, error: null });
+  expect(await dashboard.update()).toEqual({ version: "99.0.0-amp.1", how: "dashboard", installing: false, error: null });
 
   expect((await dashboard.install()).status).toBe(202);
   expect((await dashboard.install()).status).toBe(202);
@@ -64,8 +65,25 @@ test("the Update button installs once at a time, and shows why an install failed
 
 test("without an install, as in a terminal's VM Bridge, the dashboard shows the command and refuses to install", async () => {
   const dashboard = await bridgeWithRelease({});
-  expect(await dashboard.update()).toMatchObject({ version: "99.0.0", how: "command" });
+  expect(await dashboard.update()).toMatchObject({ version: "99.0.0-amp.1", how: "command" });
   expect((await dashboard.install()).status).toBe(400);
+});
+
+test("a cached stock update cannot trigger an install", async () => {
+  const dashboard = await bridgeWithRelease({ installUpdate: async () => { throw new Error("unexpected install"); } }, false);
+  expect(await dashboard.update()).toBeNull();
+  expect((await dashboard.install()).status).toBe(400);
+});
+
+test("fork revisions and upstream notices stay separate", async () => {
+  const settings = new Settings(openDatabase(":memory:"));
+  settings.set("latestRelease", { version: "1.1.66", checkedAt: 0 });
+  const check = bothChannels(settings, "1.1.66-amp.9", () => {}, async (url) =>
+    Response.json({ tag_name: url.includes("ThewindMom/") ? "v1.1.66-amp.10" : "v1.1.67" }));
+  expect(check.upstream()).toBeNull();
+  await check.job.run();
+  expect(check.upstream()).toBe("1.1.67");
+  expect(check.available()).toBe("1.1.66-amp.10");
 });
 
 test("the background release check asks GitHub at most every few hours and offers only a newer release", async () => {

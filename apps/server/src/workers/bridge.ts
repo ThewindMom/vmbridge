@@ -96,7 +96,7 @@ export class BridgeObject extends DurableObject<Env> {
 
     // A Worker updates when its GitHub repository gets the new release, so the dashboard shows how instead of a button.
     const release = releaseCheck(bridge.settings, packageJson.version, () => fleet.emit("changed"));
-    const update = { available: release.available, check: release.refresh, how: "cloudflare" as const, install: null };
+    const update = { available: release.available, upstream: release.upstream, check: release.refresh, how: "cloudflare" as const, install: null };
     const admin = new Admin({ ...bridge, version: packageJson.version, startedAt: Date.now(), network: workerNetwork, passwordSource: `the Worker's ${passwordVariable} secret`, update, capy: null });
     gateway.vms = vmRoutes({ ...bridge, overview: () => admin.overview() });
     const jobs = new AlarmJobs(this.ctx.storage, [...bridgeJobs({ hub, linkedTasks, fleet, boat, stats, openCodeSessions, usage, budget, facts, traffic }), release.job]);

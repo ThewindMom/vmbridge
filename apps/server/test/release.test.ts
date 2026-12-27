@@ -27,7 +27,9 @@ test("finds a file's checksum in SHA256SUMS, in text or binary mode, and nothing
 
 test("reads the latest version from the release tag", async () => {
   const answer = (status: number, body: unknown) => async () => Response.json(body, { status });
-  expect(await latestVersion(answer(200, { tag_name: "v1.2.3" }))).toBe("1.2.3");
+  expect(await latestVersion(answer(200, { tag_name: "v1.2.3-amp.1" }))).toBe("1.2.3-amp.1");
+  expect(await latestVersion(answer(404, {}))).toBeNull();
+  await expect(latestVersion(answer(200, { tag_name: "v1.2.3" }))).rejects.toThrow("Amp version tag");
   await expect(latestVersion(answer(403, { message: "rate limited" }))).rejects.toThrow("403");
   await expect(latestVersion(answer(200, { tag_name: "nightly" }))).rejects.toThrow("no version tag");
 });

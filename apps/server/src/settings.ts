@@ -83,6 +83,7 @@ export interface SettingValues {
   budgetNoticeMonth: number | null;
   /** The latest VM Bridge release seen on GitHub, for the dashboard's update notice. */
   latestRelease: { version: string; checkedAt: number } | null;
+  latestAmpRelease: { version: string; checkedAt: number } | null;
   /**
    * The version that last took requests with this database, how many migrations the database had, and when it stopped:
    * null while it runs, or when it was killed. An update that fails is undone by it (see apps/cli/src/undo.ts).
@@ -159,6 +160,7 @@ const defaults: { [K in keyof SettingValues]: () => SettingValues[K] } = {
   budget: () => ({ monthlyUsd: null, stopAtLimit: false }),
   budgetNoticeMonth: () => null,
   latestRelease: () => null,
+  latestAmpRelease: () => null,
   served: () => null,
   failedUpdate: () => null,
   compactedAt: () => null,

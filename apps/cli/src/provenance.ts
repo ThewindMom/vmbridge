@@ -21,9 +21,9 @@ export function verifyBundle(bundle: SerializedBundle, sha256: string, trust: Tr
   // Checks the certificate, its public log entry and the signature over the record.
   const { identity } = new Verifier(trust).verify(toSignedEntity(parsed), { extensions: { issuer } });
   // Compared here, since the library reads the name it is given as a pattern that may match only part of the signer's.
-  if (identity?.subjectAlternativeName !== signer) throw new Error(`it was signed by ${identity?.subjectAlternativeName ?? "someone unknown"}`);
   const record = JSON.parse(parsed.content.dsseEnvelope.payload.toString("utf8")) as { subject?: { digest?: { sha256?: string } }[] };
   if (!record.subject?.some((subject) => subject.digest?.sha256 === sha256)) throw new Error("it is for another file");
+  if (identity?.subjectAlternativeName !== signer) throw new Error(`it was signed by ${identity?.subjectAlternativeName ?? "someone unknown"}`);
 }
 
 /** Sigstore's current certificates and log keys, checked against the ones this build came with. */

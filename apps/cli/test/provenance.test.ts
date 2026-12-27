@@ -14,9 +14,9 @@ const trust = toTrustMaterial(
 const release54 = "013e167d16840f60e3c00eadf1d97ff2825e54777913f9e31ab5458b33ad61ac";
 const release14 = "b02f2dbfd544766906f378e12a4bc4931ef353e2da64b257019d3badb07d880e";
 
-test("accepts a program the release workflow built on main", async () => {
+test("refuses even a genuine upstream main build for an Amp fork update", async () => {
   const bundle = await fixture("v1.1.54");
-  expect(() => verifyBundle(bundle, release54, trust)).not.toThrow();
+  expect(() => verifyBundle(bundle, release54, trust)).toThrow("signed by https://github.com/vkpdeveloper/vmbridge/.github/workflows/release.yml@refs/heads/main");
 });
 
 test("refuses another program, also when the record is changed to list it", async () => {

@@ -160,11 +160,17 @@ function BridgeCard({ data }: NodeProps<BridgeNode>) {
       <div className="flex items-center gap-3 p-3.5">
         <Logo className="size-9" />
         <div className="min-w-0 flex-1">
-          <div className="font-semibold">VM Bridge</div>
+          <div className="font-semibold">VM Bridge · Amp fork</div>
           <div className="font-mono text-xs text-muted-foreground">v{overview.bridge.version}</div>
         </div>
       </div>
       {overview.bridge.update && <UpdateRow update={overview.bridge.update} />}
+      {overview.bridge.upstream && (
+        <div className="border-t px-3.5 py-2.5 text-[13px]">
+          <div>Upstream v{overview.bridge.upstream}</div>
+          <div className="text-xs text-muted-foreground">Only Amp fork releases can be installed here.</div>
+        </div>
+      )}
       {overview.providers.length === 0 && <div className="border-t px-3.5 py-2.5 text-[13px] text-muted-foreground">No provider yet</div>}
       <Handle type="source" position={stacked ? Position.Bottom : Position.Right} style={stacked ? stackedHandle : undefined} isConnectable={false} className={hidden} />
     </div>
@@ -207,7 +213,7 @@ function CloudflareUpdate({ version }: { version: string }) {
   const commands = [
     "git clone https://github.com/YOUR-NAME/YOUR-REPOSITORY.git vmbridge-worker",
     "cd vmbridge-worker",
-    `git fetch --no-tags https://github.com/vkpdeveloper/vmbridge.git refs/tags/v${version}`,
+    `git fetch --no-tags https://github.com/ThewindMom/vmbridge.git refs/tags/v${version}`,
     "git read-tree -u --reset FETCH_HEAD",
     "git checkout HEAD -- wrangler.jsonc",
     `git commit -m "VM Bridge ${version}"`,

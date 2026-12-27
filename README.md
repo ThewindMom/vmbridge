@@ -39,14 +39,16 @@ On a budget? Agent37 is the cheapest provider VM Bridge supports.
 
 ## Install
 
-macOS and Linux:
+For the Amp fork, build from this checkout with the Bun version in `package.json`. The upstream installer replaces Amp with stock VM Bridge.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/vkpdeveloper/vmbridge/main/install.sh | sh
+bun install --frozen-lockfile
+bun run compile
+dist/vmbridge --version
 ```
 
-This installs `vmbridge` (and `vb` as a short name) in `~/.local/bin`. Run `vmbridge update` to
-update: it only installs programs that GitHub confirms were built by this repository's release workflow
+Run `dist/vmbridge` directly. Once the fork publishes a release, `sh install.sh` installs it in `~/.local/bin`.
+`vmbridge update` only installs `-amp.N` releases with Amp support that GitHub confirms were built by ThewindMom/vmbridge's release workflow
 from `main`. If the new version does not start, the version before comes back with its data.
 
 Or run it on Cloudflare with no machine of your own:

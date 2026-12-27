@@ -1,10 +1,10 @@
 #!/bin/sh
 # Installs VM Bridge (server, dashboard and CLI in one file) on macOS or Linux.
-#   curl -fsSL https://raw.githubusercontent.com/vkpdeveloper/vmbridge/main/install.sh | sh
+#   Run this fork's installer with sh install.sh.
 # VMBRIDGE_INSTALL_DIR picks where the file goes (default ~/.local/bin).
 set -eu
 
-repo="vkpdeveloper/vmbridge"
+repo="ThewindMom/vmbridge"
 dir="${VMBRIDGE_INSTALL_DIR:-$HOME/.local/bin}"
 
 case "$(uname -s)" in
@@ -58,6 +58,10 @@ chmod 755 "$tmp"
 # Check the download runs before it replaces a working install.
 if ! version="$("$tmp" --version 2>/dev/null)"; then
   echo "The downloaded VM Bridge does not run on this machine. Nothing was changed." >&2
+  exit 1
+fi
+if ! printf '%s\n' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+-amp\.[0-9]+$' || ! sizes="$("$tmp" amp sizes)" || ! printf '%s\n' "$sizes" | grep -q medium; then
+  echo "The download lacks Amp orb support. Nothing was changed." >&2
   exit 1
 fi
 mv "$tmp" "$dir/vmbridge"

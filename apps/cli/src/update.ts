@@ -1,6 +1,6 @@
 import { constants, copyFileSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { childEnv, compiled, databasePath, dataDir, inspectDatabase, isNewer, latestVersion, noRoomForCopy, openDatabase, Settings, version } from "@vmbridge/server";
+import { childEnv, compiled, databasePath, dataDir, inspectDatabase, newerAmpVersion, latestVersion, noRoomForCopy, openDatabase, Settings, version } from "@vmbridge/server";
 import { updateMenubar } from "./menubar.ts";
 import { localUrl, restartSignal, runningPid, stopProcess } from "./process.ts";
 import { downloadRelease } from "./release.ts";
@@ -92,7 +92,8 @@ export async function update({ check }: { check: boolean }) {
     return console.log(`VM Bridge ${version} runs from source here (with Bun), so it does not update itself. Pull the repository to update.`);
   }
   const latest = await latestVersion();
-  if (!isNewer(latest, version)) return console.log(`VM Bridge ${version} is up to date.`);
+  if (!latest) return console.log(`No published Amp fork release found. Keeping VM Bridge ${version}.`);
+  if (!newerAmpVersion(latest, version)) return console.log(`VM Bridge ${version} is up to date.`);
   if (check) return console.log(`VM Bridge ${latest} is available (this is ${version}). Install it with \`vmbridge update\`.`);
 
   const noRoom = noRoomForCopy(databasePath());
@@ -109,6 +110,8 @@ export async function update({ check }: { check: boolean }) {
     writeFileSync(next, bytes, { mode: 0o755 });
     const reported = Bun.spawnSync([next, "--version"], { env: childEnv() }).stdout.toString().trim();
     if (reported !== latest) throw new Error("The downloaded VM Bridge does not run on this machine. Nothing was changed.");
+    const amp = Bun.spawnSync([next, "amp", "sizes"], { env: childEnv(), timeout: 10_000 });
+    if (!amp.success || !amp.stdout.toString().includes("medium")) throw new Error("The download lacks Amp orb support. Nothing was changed.");
     // A copy, so `vmbridge` is never missing. It costs no space where the disk can share it, as on macOS.
     copyFileSync(target, previousPath(target), constants.COPYFILE_FICLONE);
     renameSync(next, target);
