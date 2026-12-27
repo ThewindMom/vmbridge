@@ -152,6 +152,7 @@ function ModelUsage({ thread, result }: { thread: string; result?: AmpModelUsage
             result
           ) : (
             <>
+              {result.savedThrough && <p className="text-muted-foreground">Saved reports through {new Date(result.savedThrough).toLocaleString()}. Totals may be incomplete.</p>}
               {result.models.length > 0 && `${result.models.join(", ")} · `}
               {result.requests.toLocaleString()} requests · {(result.input + result.output).toLocaleString()} tokens ({result.input.toLocaleString()} in,{" "}
               {result.output.toLocaleString()} out) · ${result.credits.toFixed(2)} Amp credits

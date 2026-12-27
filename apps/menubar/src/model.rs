@@ -19,6 +19,22 @@ pub struct Overview {
     pub projects: Vec<Project>,
     pub budget: Budget,
     pub capy: Option<Capy>,
+    pub amp: Option<Amp>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct Amp {
+    pub orbs: Vec<Orb>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct Orb {
+    pub id: String,
+    pub title: Option<String>,
+    pub size: Option<String>,
+    pub status: String,
 }
 
 impl Overview {

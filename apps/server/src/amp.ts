@@ -27,8 +27,10 @@ for (const [cpu, memory] of [
 
 const image = "us-central1-docker.pkg.dev/amp-prod-0/amp-orb/amp-orb:latest";
 const mount = "/mnt/agent37-data";
-const owner = "vmbridge-amp";
+const legacy = "vmbridge-amp";
 interface Instance {
+  status_reason?: string;
+  auto_sleep?: boolean;
   id: string;
   status: string;
   type?: string;
@@ -90,11 +92,15 @@ export async function ampCharges(key: string, db: AmpJournal, start: number, end
 
 export async function ampHealth(key: string): Promise<AmpHealth> {
   const request = agent37(key, AbortSignal.timeout(15000));
-  const [wallet, { data }] = await Promise.all([
-    request<{ balance_usd: number; memory_limit_gb: number; past_due: boolean }>("GET", "/billing"),
+  const [wallet, { data }, template] = await Promise.all([
+    request<{ balance_usd: number; memory_limit_gb: number; instance_limit: number; past_due: boolean }>("GET", "/billing"),
     request<{ data: Instance[] }>("GET", "/instances"),
+    request<{ image_ref: string; entrypoint: string[]; status: string }>("GET", "/templates/amp-orb").catch(() => null),
   ]);
   return {
+    templateReady: template?.image_ref === image && template.entrypoint?.join(" ") === "sleep infinity" && template.status === "ready",
+    instances: data.length,
+    instanceLimit: wallet.instance_limit,
     balance: wallet.balance_usd,
     limit: wallet.memory_limit_gb,
     pastDue: wallet.past_due,
@@ -102,9 +108,9 @@ export async function ampHealth(key: string): Promise<AmpHealth> {
   };
 }
 
-export async function ampMetrics(key: string, id: string): Promise<AmpMetrics> {
+export async function ampMetrics(key: string, id: string, db: AmpJournal): Promise<AmpMetrics> {
   const request = agent37(key, AbortSignal.timeout(15000));
-  if (!/^[a-z0-9]+$/i.test(id) || !(await orbs(request)).some((vm) => vm.id === id)) throw new Error("Unknown Amp instance.");
+  if (!/^[a-z0-9]+$/i.test(id) || !(await orbs(request, db)).some((vm) => vm.id === id)) throw new Error("Unknown Amp instance.");
   const { series, limits } = await request<{ series: Record<string, [number, number][]>; limits: Record<string, number> }>(
     "GET",
     `/instances/${id}/metrics?hours=24`,
@@ -118,9 +124,28 @@ export async function ampMetrics(key: string, id: string): Promise<AmpMetrics> {
   });
 }
 
-async function orbs(request: ReturnType<typeof agent37>) {
+function owned(db: AmpJournal, vm: Instance, orb: string) {
+  return (
+    vm.metadata?.amp_orb === orb &&
+    (vm.metadata.controller === db.controller ||
+      (vm.metadata.controller === legacy && !!db.one("SELECT 1 FROM machines WHERE id=? AND orb=?", vm.id, orb)))
+  );
+}
+
+export async function checkAmpKey(key: string, db: AmpJournal) {
+  const request = agent37(key, AbortSignal.timeout(15000));
+  const rows = await orbs(request, db);
+  for (const machine of db.inventory()) if (!rows.some((vm) => vm.id === machine.id && vm.metadata?.amp_orb === machine.orb)) return false;
+  for (const copy of db.all<{ name: string; snapshot: string | null }>("SELECT name,snapshot FROM copies WHERE status!='missing'")) {
+    const remote = await request<Snapshot | null>("GET", `/templates/${copy.name}`);
+    if (!copy.snapshot || remote?.revisions?.[0]?.snapshot_id !== copy.snapshot) return false;
+  }
+  return true;
+}
+
+async function orbs(request: ReturnType<typeof agent37>, db: AmpJournal, review = false) {
   const { data } = await request<{ data: Instance[] }>("GET", "/instances");
-  return data.filter((vm) => vm.metadata?.controller === owner && vm.metadata.amp_orb);
+  return data.filter((vm) => vm.metadata?.amp_orb && (owned(db, vm, vm.metadata.amp_orb) || (review && vm.metadata.controller === legacy)));
 }
 
 function prices(type: string | undefined, { cpu, memory, disk }: NonNullable<AmpOrb["resources"]>) {
@@ -150,8 +175,8 @@ function meter(db: AmpJournal, vm: Instance) {
   );
 }
 
-export async function listAmp(key: string): Promise<AmpOrb[]> {
-  const instances = await orbs(agent37(key, AbortSignal.timeout(30_000)));
+export async function listAmp(key: string, db: AmpJournal): Promise<AmpOrb[]> {
+  const instances = await orbs(agent37(key, AbortSignal.timeout(30_000)), db);
   return instances.map(({ id, status, metadata, resources, type }) => {
     const size = metadata?.size ?? null;
     const spec = ampSizes.get(size ?? "");
@@ -220,7 +245,7 @@ async function saveCopy(db: AmpJournal, request: Request37, orb: string, id: str
 
 export async function recoveryCopy(key: string, db: AmpJournal, id: string) {
   const request = agent37(key, AbortSignal.timeout(60_000));
-  const vm = (await orbs(request)).find((item) => item.id === id);
+  const vm = (await orbs(request, db)).find((item) => item.id === id);
   if (!vm || !/^[a-z0-9]+$/i.test(id)) throw new Error("Unknown Amp instance.");
   const orb = vm.metadata!.amp_orb!;
   await db.exclusive(orb, () => saveCopy(db, request, orb, id, null));
@@ -248,7 +273,7 @@ export async function reviewAmp(key: string, db: AmpJournal, id: string, action:
   if (!issue || !/^[a-z0-9]+$/i.test(id)) throw new Error("Refresh the inventory first.");
   const { orb } = issue;
   await db.exclusive(orb, async () => {
-    const matches = (await orbs(agent37(key, AbortSignal.timeout(15000)))).filter((vm) => vm.metadata?.amp_orb === orb);
+    const matches = (await orbs(agent37(key, AbortSignal.timeout(15000)), db, true)).filter((vm) => vm.metadata?.amp_orb === orb);
     const vm = matches[0];
     if (action === "forget" && !matches.length && issue.reason === "Missing from Agent37") {
       db.run("DELETE FROM machines WHERE id=? AND orb=?", id, orb);
@@ -282,7 +307,9 @@ export function expiredProjects(db: AmpJournal, policy: AmpRetention, now = Date
   let cost = 0;
   return rows.filter(({ at, bytes }, index) => {
     cost += ((bytes ?? 0) / 2 ** 30) * 0.08;
-    return (policy.count > 0 && index >= policy.count) || (policy.days > 0 && now - at >= policy.days * 86400000) || (policy.usd > 0 && cost > policy.usd);
+    return (
+      (policy.count > 0 && index >= policy.count) || (policy.days > 0 && now - at >= policy.days * 86400000) || (policy.usd > 0 && cost > policy.usd)
+    );
   });
 }
 
@@ -293,13 +320,13 @@ interface Machine {
   attempts: number;
 }
 
-export async function reconcileAmp(key: string, db: AmpJournal) {
+export async function reconcileAmp(key: string, db: AmpJournal, connected = () => false) {
   const request = agent37(key, AbortSignal.timeout(90_000));
   const review: AmpLifecycle["review"] = [];
   try {
     const known = db.all<Machine>("SELECT * FROM machines");
     const started = Date.now();
-    const instances = await orbs(request);
+    const instances = await orbs(request, db, true);
     const changed = (orb: string, id: string) =>
       db.one("SELECT 1 FROM jobs WHERE orb=? AND until_ms>? UNION ALL SELECT 1 FROM meter WHERE id=? AND at>=?", orb, Date.now(), id, started);
     for (const vm of instances) {
@@ -322,7 +349,7 @@ export async function reconcileAmp(key: string, db: AmpJournal) {
             if (!db.run("UPDATE machines SET attempts=attempts+1 WHERE id=? AND orb=? AND expected='delete' AND attempts<5", id, orb)) return;
             if (!/^[a-z0-9]+$/i.test(id)) throw new Error("Invalid instance ID.");
             const current = await request<Instance>("GET", `/instances/${id}`);
-            if (current.id !== id || current.metadata?.controller !== owner || current.metadata.amp_orb !== orb) throw new Error("Ownership changed.");
+            if (current.id !== id || !owned(db, current, orb)) throw new Error("Ownership changed.");
             await request("DELETE", `/instances/${id}`);
             db.run("DELETE FROM machines WHERE id=?", id);
             db.event(orb, id, "Delete retry succeeded");
@@ -333,14 +360,36 @@ export async function reconcileAmp(key: string, db: AmpJournal) {
         }
       } else if (row.expected !== status && !(row.expected === "sleeping" && status === "stopped")) {
         review.push({ orb, id, reason: `Expected ${row.expected}, found ${status}` });
+      } else if (status === "running" && vm.auto_sleep && connected() && !changed(orb, id) && /^[a-z0-9]+$/i.test(id)) {
+        try {
+          await db.exclusive(orb, async () => {
+            if (!connected() || !db.one("SELECT 1 FROM machines WHERE id=? AND orb=? AND expected='running'", id, orb)) return;
+            const current = await request<Instance>("GET", `/instances/${id}`);
+            if (current.id === id && current.status === "running" && owned(db, current, orb) && connected()) {
+              const { stdout } = await request<{ stdout: string }>("POST", `/instances/${id}/exec`, {
+                command: `git -C /home/user/workspace/repo remote get-url origin 2>/dev/null | sed -nE 's#^.*github[.]com[:/]([a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+)$#\\1#p'`,
+              });
+              const repo = stdout?.trim().replace(/\.git$/, "");
+              if (repo && /^[\w.-]{1,100}\/[\w.-]{1,100}$/.test(repo))
+                db.run(
+                  "INSERT INTO metadata(orb,repo) VALUES(?,?) ON CONFLICT(orb) DO UPDATE SET repo=excluded.repo",
+                  orb.replace(/-tools$/, ""),
+                  repo,
+                );
+            }
+          });
+        } catch {
+          review.push({ orb, id, reason: "Keepalive failed" });
+        }
       }
     }
     for (const { id, orb, expected } of known) {
       if (instances.some((vm) => vm.id === id && vm.metadata?.amp_orb === orb)) continue;
       if (changed(orb, id)) continue;
-      db.observe(orb, id, "deleted", Date.now());
-      if (expected === "delete") db.run("DELETE FROM machines WHERE id=? AND expected='delete'", id);
-      else review.push({ orb, id, reason: "Missing from Agent37" });
+      if (expected === "delete") {
+        db.observe(orb, id, "deleted", Date.now());
+        db.run("DELETE FROM machines WHERE id=? AND expected='delete'", id);
+      } else review.push({ orb, id, reason: "Missing from Agent37" });
     }
     for (const { name } of db.all<{ name: string }>("SELECT name FROM copies WHERE status != 'missing'")) {
       await inspectCopy(db, request, name);
@@ -383,6 +432,7 @@ export async function dispatchAmp(
         db,
         { orb, op, fallback, snapshot, token: env.ORB_TOKEN, type: env.ORB_TYPE, image: env.ORB_IMAGE, url: env.AMP_URL },
         overBudget,
+        key,
       );
     } catch (error) {
       if (!(error instanceof BudgetReached)) db.event(orb, "", `${op} failed`);
@@ -402,19 +452,28 @@ interface Job {
   url?: string;
 }
 
-async function dispatch(request: Request37, db: AmpJournal, job: Job, overBudget: () => boolean) {
+async function dispatch(request: Request37, db: AmpJournal, job: Job, overBudget: () => boolean, keyForCleanup: string) {
   const started = Date.now();
   const { orb, op, token, snapshot } = job;
-  const matches = (await orbs(request)).filter((vm) => vm.metadata?.amp_orb === orb);
+  const matches = (await orbs(request, db, true)).filter((vm) => vm.metadata?.amp_orb === orb);
   if (matches.length > 1) throw new Error("More than one instance owns this orb. Check vmbridge amp list.");
   let vm = matches[0];
-  if (op === "spawn" && (!vm || ["sleeping", "stopped", "stopping"].includes(vm.status)) && overBudget()) {
+  if (vm && !owned(db, vm, orb)) throw new Error("Review and adopt the legacy instance in Accounts → Amp first.");
+  if (!vm && op === "spawn" && db.one("SELECT 1 FROM machines WHERE orb=?", orb))
+    throw new Error("Missing machine. Review Agent37 before replacing its disk.");
+  if (
+    op === "spawn" &&
+    (!vm || ["sleeping", "stopped", "stopping"].includes(vm.status)) &&
+    overBudget() &&
+    !(vm && db.run("DELETE FROM wake_pass WHERE id=? AND expires>?", vm.id, Date.now()))
+  ) {
     db.event(orb, vm?.id ?? "", "Budget refused start");
     throw new BudgetReached("VM Bridge monthly budget reached. Raise the limit in Usage before starting this orb.");
   }
   const size = (op === "spawn" && job.type) || vm?.metadata?.size || job.fallback;
   const spec = ampSizes.get(size);
   const cache = snapshot ? JSON.stringify([snapshot, size]) : null;
+  let restored: string | undefined;
   if (!vm) {
     if (op !== "spawn") {
       if (op === "delete") {
@@ -442,6 +501,8 @@ async function dispatch(request: Request37, db: AmpJournal, job: Job, overBudget
     );
     const pin = recovery ? await inspectCopy(db, request, recovery.name) : saved && (await inspectCopy(db, request, saved.name));
     if (recovery && !pin) throw new Error("Selected recovery copy unavailable. Review Accounts → Amp.");
+    db.run("INSERT OR IGNORE INTO launches VALUES(?,?)", orb, crypto.randomUUID());
+    const nonce = db.one<{ nonce: string }>("SELECT nonce FROM launches WHERE orb=?", orb)!.nonce;
     vm = await request<Instance>(
       "POST",
       "/instances",
@@ -452,20 +513,27 @@ async function dispatch(request: Request37, db: AmpJournal, job: Job, overBudget
         type,
         resources,
         mount_path: mount,
-        metadata: { controller: owner, amp_orb: orb, size },
+        auto_sleep: true,
+        idle_timeout_seconds: 1800,
+        auto_wake: false,
+        metadata: { controller: db.controller, amp_orb: orb, size },
       },
-      recovery ? `${owner}-${orb}-${recovery.name}` : `${owner}-${orb}`,
+      nonce,
     );
-    if (pin && vm.metadata?.amp_orb === orb && vm.metadata.controller === owner) {
-      if (recovery) db.run("DELETE FROM restore WHERE orb=? AND name=?", orb, recovery.name);
+    if (pin && vm.metadata?.amp_orb === orb && vm.metadata.controller === db.controller) {
+      restored = recovery?.name;
       db.event(orb, vm.id, recovery ? "Restored recovery snapshot" : "Restored project snapshot", started);
     }
   }
-  if (!/^[a-z0-9]+$/i.test(vm.id) || vm.metadata?.controller !== owner || vm.metadata.amp_orb !== orb) {
+  if (!/^[a-z0-9]+$/i.test(vm.id) || !owned(db, vm, orb)) {
     throw new Error("Agent37 returned an unexpected instance.");
   }
   const path = `/instances/${vm.id}`;
   const id = vm.id;
+  db.run("DELETE FROM launches WHERE orb=?", orb);
+  if (op === "spawn" && (!token || !spec || vm.metadata?.size !== size)) {
+    throw new Error("Missing spawn credential or size mismatch. Use Change Orb to replace the orb.");
+  }
   const expected = op === "spawn" ? "running" : op === "pause" ? "sleeping" : "delete";
   db.run("INSERT OR REPLACE INTO machines(id,orb,expected) VALUES(?,?,?)", id, orb, expected);
   meter(db, vm);
@@ -475,40 +543,67 @@ async function dispatch(request: Request37, db: AmpJournal, job: Job, overBudget
     db.event(orb, id, "Deleted", started);
     return;
   }
-  if (op === "spawn" && (!token || !spec || vm.metadata.size !== size)) {
-    throw new Error("Missing spawn credential or size mismatch. Use Change Orb to replace the orb.");
-  }
-  let transition = false;
-  for (;;) {
-    if (op === "pause" && ["sleeping", "stopped"].includes(vm.status)) {
-      meter(db, vm);
-      db.event(orb, id, "Paused", started);
-      if (cache) {
-        const previous = db.one<{ name: string }>("SELECT name FROM copies WHERE source=? AND cache=? ORDER BY rowid DESC LIMIT 1", id, cache);
-        if (!previous || !(await inspectCopy(db, request, previous.name))) await saveCopy(db, request, orb, id, cache);
+  const waking = op === "spawn" && ["sleeping", "stopped", "stopping"].includes(vm.status);
+  let accepted = false;
+  try {
+    let transition = false;
+    for (;;) {
+      if (op === "pause" && ["sleeping", "stopped"].includes(vm.status)) {
+        meter(db, vm);
+        db.event(orb, id, "Paused", started);
+        if (cache) {
+          const previous = db.one<{ name: string }>("SELECT name FROM copies WHERE source=? AND cache=? ORDER BY rowid DESC LIMIT 1", id, cache);
+          if (!previous || !(await inspectCopy(db, request, previous.name))) await saveCopy(db, request, orb, id, cache);
+        }
+        return;
       }
-      return;
+      if (op === "spawn" && vm.status === "running") break;
+      if (!transition && ["running", "stopped", "sleeping"].includes(vm.status)) {
+        const action = op === "pause" ? "sleep" : "start";
+        const ack = await request<Instance>("POST", `${path}/${action}`);
+        vm.status_reason = ack.status_reason;
+        vm.status = ack.status;
+        transition = true;
+        continue;
+      }
+      if (!["provisioning", "starting", "stopping", "waking", "restarting", "updating"].includes(vm.status)) {
+        throw new Error("Agent37 could not transition this orb. Check vmbridge amp list.");
+      }
+      await Bun.sleep(1000);
+      vm = await request<Instance>("GET", path);
+      if (vm.id !== id || !owned(db, vm, orb)) throw new Error("Ownership changed.");
     }
-    if (op === "spawn" && vm.status === "running") break;
-    if (!transition && ["running", "stopped", "sleeping"].includes(vm.status)) {
-      const action = op === "pause" ? "sleep" : "start";
-      const ack = await request<{ status: string }>("POST", `${path}/${action}`);
-      vm.status = ack.status;
-      transition = true;
-      continue;
+    meter(db, vm);
+    if (waking && vm.auto_sleep === false) await request("PATCH", path, { auto_sleep: true, idle_timeout_seconds: 1800, auto_wake: false });
+    if (waking) db.run("DELETE FROM boots WHERE id=?", id);
+    if (vm.status_reason === "memory_not_restored") {
+      db.event(orb, id, "Cold boot after sleep");
+      db.run("INSERT OR REPLACE INTO boots VALUES(?,?)", id, vm.status_reason);
     }
-    if (!["provisioning", "starting", "stopping", "waking", "restarting", "updating"].includes(vm.status)) {
-      throw new Error("Agent37 could not transition this orb. Check vmbridge amp list.");
+    // Exec defaults to the image's user. Keep the credential out of the instance's persistent configuration.
+    const bootstrap = Date.now();
+    const command = `test "$(id -un)" = user && cd /home/user && export ORB_TOKEN=${quote(token!)} AMP_URL=${quote(job.url || "https://ampcode.com")} && exec amp orb bootstrap`;
+    const result = await request<{ pid: number }>("POST", `${path}/exec`, { command, background: true });
+    if (!(result.pid > 0)) throw new Error("Agent37 did not acknowledge the Amp bootstrap process.");
+    accepted = true;
+    db.event(orb, id, "Bootstrap accepted", bootstrap);
+    if (restored) db.run("DELETE FROM restore WHERE orb=? AND name=?", orb, restored);
+    db.event(orb, id, matches.length ? "Resumed" : "Created", started);
+  } catch (error) {
+    if (waking && !accepted) db.run("UPDATE machines SET expected='sleeping' WHERE id=? AND orb=?", id, orb);
+    if (op === "spawn" && !matches.length && !accepted) {
+      db.run("UPDATE machines SET expected='delete' WHERE id=? AND orb=?", id, orb);
+      try {
+        const cleanup = agent37(keyForCleanup, AbortSignal.timeout(10000));
+        const current = await cleanup<Instance>("GET", path);
+        if (current.id !== id || !owned(db, current, orb)) throw new Error("Ownership changed.");
+        await cleanup("DELETE", path);
+        db.run("DELETE FROM machines WHERE id=?", id);
+        db.event(orb, id, "Deleted", started);
+      } catch {
+        db.event(orb, id, "Delete retry deferred");
+      }
     }
-    await Bun.sleep(1000);
-    vm = await request<Instance>("GET", path);
+    throw error;
   }
-  meter(db, vm);
-  // Exec defaults to the image's user. Keep the credential out of the instance's persistent configuration.
-  const bootstrap = Date.now();
-  const command = `test "$(id -un)" = user && cd /home/user && export ORB_TOKEN=${quote(token!)} AMP_URL=${quote(job.url || "https://ampcode.com")} && exec amp orb bootstrap`;
-  const result = await request<{ pid: number }>("POST", `${path}/exec`, { command, background: true });
-  if (!(result.pid > 0)) throw new Error("Agent37 did not acknowledge the Amp bootstrap process.");
-  db.event(orb, id, "Bootstrap accepted", bootstrap);
-  db.event(orb, id, matches.length ? "Resumed" : "Created", started);
 }

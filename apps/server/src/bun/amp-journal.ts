@@ -12,6 +12,7 @@ export function ampThread(orb: string) {
 
 // Dispatch processes share this journal with the controller, not the dashboard's settings database.
 export class AmpJournal extends BunSql {
+  readonly controller: string;
   constructor(dir: string) {
     super(new Database(join(dir, "amp.sqlite"), { create: true }));
     this.exec(`PRAGMA busy_timeout=5000;
@@ -24,6 +25,13 @@ export class AmpJournal extends BunSql {
       CREATE TABLE IF NOT EXISTS timing(event INTEGER PRIMARY KEY, operation TEXT, ms INTEGER);
       CREATE TABLE IF NOT EXISTS restore(orb TEXT PRIMARY KEY,name TEXT UNIQUE);
       CREATE TABLE IF NOT EXISTS attribution(orb TEXT PRIMARY KEY,title TEXT,repo TEXT);
+      CREATE TABLE IF NOT EXISTS controller(singleton INTEGER PRIMARY KEY, name TEXT);
+      CREATE TABLE IF NOT EXISTS wake_pass(id TEXT PRIMARY KEY, expires INTEGER);
+      CREATE TABLE IF NOT EXISTS launches(orb TEXT PRIMARY KEY, nonce TEXT);
+      CREATE TABLE IF NOT EXISTS metadata(orb TEXT PRIMARY KEY, archived INTEGER, checked INTEGER, repo TEXT);
+      CREATE TABLE IF NOT EXISTS history(thread TEXT, start INTEGER, end INTEGER, report TEXT, PRIMARY KEY(thread,start,end));
+      CREATE TABLE IF NOT EXISTS durations(span INTEGER PRIMARY KEY, ms INTEGER);
+      CREATE TABLE IF NOT EXISTS boots(id TEXT PRIMARY KEY, reason TEXT);
       CREATE TABLE IF NOT EXISTS retention(singleton INTEGER PRIMARY KEY, days INTEGER, count INTEGER, usd REAL);
       CREATE UNIQUE INDEX IF NOT EXISTS meter_open ON meter(id) WHERE ended IS NULL;
       CREATE TABLE IF NOT EXISTS storage(name TEXT PRIMARY KEY, kind TEXT, snapshot TEXT, bytes INTEGER, at INTEGER, ended INTEGER);
@@ -35,6 +43,8 @@ export class AmpJournal extends BunSql {
       CREATE TRIGGER IF NOT EXISTS storage_delete AFTER DELETE ON copies BEGIN
         UPDATE storage SET ended=CAST(unixepoch('subsec')*1000 AS INTEGER) WHERE name=OLD.name AND ended IS NULL;
       END;`);
+    this.run("INSERT OR IGNORE INTO controller VALUES(1,?)", `vmbridge-amp-${crypto.randomUUID()}`);
+    this.controller = this.one<{ name: string }>("SELECT name FROM controller")!.name;
     if (this.one<{ user_version: number }>("PRAGMA user_version")?.user_version === 0) {
       this.database
         .transaction(() => {
@@ -49,11 +59,27 @@ export class AmpJournal extends BunSql {
     }
   }
 
+  inventory() {
+    return this.all<{ id: string; orb: string; status: string; size: string | null; title: string | null; repo: string | null }>(`SELECT m.id,m.orb,
+      CASE WHEN m.expected='delete' THEN 'deleting' WHEN l.state='awake' THEN 'running' WHEN l.state='asleep' THEN 'sleeping' ELSE 'unknown' END status,
+      l.size,a.title,coalesce(a.repo,d.repo) repo FROM machines m LEFT JOIN meter l ON l.id=m.id AND l.ended IS NULL
+      LEFT JOIN attribution a ON a.orb=replace(m.orb,'-tools','') LEFT JOIN metadata d ON d.orb=replace(m.orb,'-tools','')`);
+  }
+
   restoreHistory(path: string) {
     const archive = new Database(path, { readonly: true });
     try {
       // Never replay pending deletions or trust a historical machine as current.
       this.transaction(() => {
+        for (const [table, fields] of [
+          ["history", "thread,start,end,report"],
+          ["metadata", "orb,archived,checked,repo"],
+          ["attribution", "orb,title,repo"],
+        ] as const) {
+          if (archive.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table))
+            for (const row of archive.query(`SELECT ${fields} FROM ${table}`).values())
+              this.database.query(`INSERT OR IGNORE INTO ${table} VALUES(${row.map(() => "?").join(",")})`).run(...row);
+        }
         const ids = archive.query<{ id: string }, []>("SELECT DISTINCT id FROM meter WHERE state='deleted'").all();
         for (const { id } of ids) {
           if (this.one("SELECT 1 FROM meter WHERE id=? UNION ALL SELECT 1 FROM machines WHERE id=?", id, id)) continue;
@@ -116,7 +142,7 @@ export class AmpJournal extends BunSql {
       repo: string | null;
     }>(
       `SELECT id,orb,state,size,hourly,max(at,?1) startedAt,min(coalesce(ended,?3),?2) endedAt,
-        (SELECT repo FROM attribution a WHERE a.orb=m.orb) repo,
+        coalesce((SELECT repo FROM attribution a WHERE a.orb=replace(m.orb,'-tools','')),(SELECT repo FROM metadata d WHERE d.orb=replace(m.orb,'-tools',''))) repo,
         (SELECT state FROM meter live WHERE live.id=m.id AND live.ended IS NULL) current
         FROM meter m WHERE state IN ('awake','asleep') AND at < ?2 AND coalesce(ended,?3)>?1 AND endedAt>startedAt ORDER BY at,rowid`,
       from,
@@ -135,8 +161,8 @@ export class AmpJournal extends BunSql {
   }
 
   activity(from: number, to: number) {
-    return this.all<{ at: number; kind: VmEvent["kind"] | "error"; provider: "agent37"; durationMs: null }>(
-      "SELECT at,kind,'agent37' provider,NULL durationMs FROM meter WHERE at>=? AND at<?",
+    return this.all<{ at: number; kind: VmEvent["kind"] | "error"; provider: "agent37"; durationMs: number | null }>(
+      "SELECT at,kind,'agent37' provider,ms durationMs FROM meter LEFT JOIN durations ON span=meter.rowid WHERE at>=? AND at<?",
       from,
       to,
     );
@@ -167,6 +193,13 @@ export class AmpJournal extends BunSql {
       this.run("INSERT INTO events VALUES(?,?,?,?)", at, orb, id, action);
       if (started !== undefined) this.run("INSERT OR REPLACE INTO timing VALUES(last_insert_rowid(),?,?)", action, at - started);
       this.record(orb, id, action, at);
+      if (started !== undefined && ["Created", "Resumed", "Paused", "Deleted"].includes(action))
+        this.run(
+          `INSERT OR IGNORE INTO durations SELECT rowid,? FROM meter WHERE id=? AND state IS NOT NULL AND at>=? ORDER BY rowid DESC LIMIT 1`,
+          at - started,
+          id,
+          started,
+        );
       this.run("DELETE FROM events WHERE rowid <= (SELECT max(rowid)-500 FROM events)");
       this.run("DELETE FROM timing WHERE event < (SELECT min(rowid) FROM events)");
     });
@@ -182,7 +215,9 @@ export class AmpJournal extends BunSql {
       failed: !!scan?.failed,
       review: JSON.parse(scan?.review ?? "[]"),
       events: this.all("SELECT * FROM events ORDER BY rowid DESC LIMIT 30"),
-      copies: this.all("SELECT name,kind,orb,status,bytes,EXISTS(SELECT 1 FROM restore r WHERE r.name=copies.name) armed FROM copies ORDER BY rowid DESC"),
+      copies: this.all(
+        "SELECT name,kind,orb,status,bytes,EXISTS(SELECT 1 FROM restore r WHERE r.name=copies.name) armed FROM copies ORDER BY rowid DESC",
+      ),
     };
   }
 }

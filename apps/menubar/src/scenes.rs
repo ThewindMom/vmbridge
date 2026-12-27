@@ -29,6 +29,18 @@ pub const ALL: &[Scene] = &[
         let text = "It holds vmbridge, atlas. Its disk and any work that is not pushed are lost.".into();
         state.confirm = Some(Confirm { title: "Delete quiet-fern?".into(), text, action: "Delete", call });
     }),
+    ("amp", |state| {
+        live(state);
+        state.servers[0].notices.clear();
+        let overview = state.servers[0].overview.as_mut().expect("just set");
+        overview.vms.clear();
+        overview.capy = None;
+        overview.amp = Some(crate::model::Amp {
+            orbs: vec![crate::model::Orb {
+                id: "test-orb".into(), title: Some("Review dashboard changes".into()), size: Some("medium".into()), status: "sleeping".into(),
+            }],
+        });
+    }),
     ("capy", |state| {
         live(state);
         state.servers[0].notices.clear();

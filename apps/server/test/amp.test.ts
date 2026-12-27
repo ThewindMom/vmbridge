@@ -101,7 +101,7 @@ const spawn = {
 };
 
 test("a spent budget stops new machines and wakes but allows reconnect, pause and delete", async () => {
-  const vm = { id: "owned", status: "sleeping", metadata: { controller: "vmbridge-amp", amp_orb: orb, size: spawn.ORB_TYPE } };
+  const vm = { id: "owned", status: "sleeping", metadata: { controller: db.controller, amp_orb: orb, size: spawn.ORB_TYPE } };
   let listed = false;
   const changes: string[] = [];
   globalThis.fetch = (async (url, init) => {
@@ -134,7 +134,7 @@ test("retention excludes recovery copies and keeps newest projects at the storag
 });
 
 test("delete retries survive restart but never follow a reused orb ID or a new spawn", async () => {
-  const vm = { id: "old", status: "running", metadata: { controller: "vmbridge-amp", amp_orb: orb, size: spawn.ORB_TYPE } };
+  const vm = { id: "old", status: "running", metadata: { controller: db.controller, amp_orb: orb, size: spawn.ORB_TYPE } };
   const deleted: string[] = [];
   let fail = true;
   globalThis.fetch = (async (url, init) => {
@@ -170,6 +170,7 @@ test("delete retries survive restart but never follow a reused orb ID or a new s
 
 test("project snapshots are opt-in, repeatable, size-specific and pinned to the original private copy", async () => {
   const source = { id: "source", status: "sleeping", metadata: { controller: "vmbridge-amp", amp_orb: orb, size: spawn.ORB_TYPE } };
+  db.run("INSERT INTO machines(id,orb,expected) VALUES('source',?,'sleeping')", orb);
   const pause = { ORB_ID: orb, ORB_OPERATION: "pause", ORB_SNAPSHOT_ID: "project/setup" };
   let name = "",
     snapshot_id = "original",
@@ -208,7 +209,13 @@ test("project snapshots are opt-in, repeatable, size-specific and pinned to the 
   await dispatchAmp("fixture", pause, "small", db, true);
   expect(saves).toBe(1);
   const create = (size: string) =>
-    dispatchAmp("fixture", { ...spawn, ORB_ID: "amp-other", ORB_TYPE: size, ORB_SNAPSHOT_ID: pause.ORB_SNAPSHOT_ID }, "small", db, true);
+    dispatchAmp(
+      "fixture",
+      { ...spawn, ORB_ID: `amp-other-${templates.length}`, ORB_TYPE: size, ORB_SNAPSHOT_ID: pause.ORB_SNAPSHOT_ID },
+      "small",
+      db,
+      true,
+    );
   await create(spawn.ORB_TYPE);
   await create("small");
   snapshot_id = "replaced";
@@ -265,11 +272,11 @@ test("Amp creates one pinned VM, sleeps it, wakes it with fresh credentials and 
     return Response.json({ status: vm.status });
   }) as typeof fetch;
   await dispatchAmp("fixture", spawn, "small", db);
-  expect((await listAmp("fixture"))[0]?.hourly).toBeCloseTo(120 / 730, 8);
+  expect((await listAmp("fixture", db))[0]?.hourly).toBeCloseTo(120 / 730, 8);
   const job = (op: string) => dispatchAmp("fixture", { ORB_ID: orb, ORB_OPERATION: op }, "small", db);
   await job("pause");
   await job("pause");
-  expect(await listAmp("fixture")).toEqual([
+  expect(await listAmp("fixture", db)).toEqual([
     { id: "mine", orb, status: "sleeping", size: "perf-8x32", resources: { cpu: 8, memory: 32, disk: 60 }, hourly: expect.closeTo(4.8 / 730, 8) },
   ]);
   await dispatchAmp("fixture", { ...spawn, ORB_TYPE: undefined, ORB_TOKEN: "second-fake-credential", AMP_URL: "https://amp.example" }, "medium", db);
@@ -280,7 +287,62 @@ test("Amp creates one pinned VM, sleeps it, wakes it with fresh credentials and 
   await job("delete");
   expect(changes).toEqual(["POST /v1/instances", "POST /v1/instances/mine/sleep", "POST /v1/instances/mine/start", "DELETE /v1/instances/mine"]);
   await dispatchAmp("fixture", { ...spawn, ORB_TYPE: undefined }, "perf-8x32", db);
-  expect((await listAmp("fixture"))[0]?.size).toBe("perf-8x32");
+  expect((await listAmp("fixture", db))[0]?.size).toBe("perf-8x32");
+});
+
+test("an unclaimed legacy orb requires adoption and a different controller is invisible", async () => {
+  const vm = { id: "existing", status: "sleeping", metadata: { controller: "vmbridge-amp", amp_orb: orb, size: "small" } };
+  globalThis.fetch = (async (_url, init) => {
+    expect(init?.method).toBe("GET");
+    return Response.json({ data: [vm] });
+  }) as typeof fetch;
+  await expect(dispatchAmp("fixture", { ORB_ID: orb, ORB_OPERATION: "delete" }, "small", db)).rejects.toThrow("adopt");
+  vm.metadata.controller = "vmbridge-amp-someone-else";
+  await reconcileAmp("fixture", db, () => true);
+  expect(db.report(false).review).toEqual([]);
+  expect(await listAmp("fixture", db)).toEqual([]);
+});
+
+test("a failed launch only removes a new disk, never an existing machine", async () => {
+  let listed = false;
+  const vm = { id: "existing", status: "running", metadata: { controller: db.controller, amp_orb: orb, size: spawn.ORB_TYPE } };
+  let deletes = 0;
+  globalThis.fetch = (async (url, init) => {
+    if (init?.method === "DELETE") {
+      deletes++;
+      return new Response(null, { status: 204 });
+    }
+    if (String(url).endsWith("/exec")) return Response.json({ pid: 0 });
+    if (String(url).endsWith("/amp-orb")) return Response.json({ image_ref: spawn.ORB_IMAGE, entrypoint: ["sleep", "infinity"], revision: 1 });
+    if (String(url).endsWith("/instances") && init?.method === "GET") return Response.json({ data: listed ? [vm] : [] });
+    return Response.json(vm);
+  }) as typeof fetch;
+  await expect(dispatchAmp("fixture", spawn, "small", db)).rejects.toThrow("acknowledge");
+  expect(deletes).toBe(1);
+  expect(db.inventory()).toEqual([]);
+  listed = true;
+  await expect(dispatchAmp("fixture", spawn, "small", db)).rejects.toThrow("acknowledge");
+  expect(deletes).toBe(1);
+  expect(db.inventory()[0]?.id).toBe(vm.id);
+});
+
+test("history restore keeps model totals and attribution, not control of machines", () => {
+  db.run("INSERT INTO history VALUES('T-one',0,100,'{}')");
+  db.run("INSERT INTO metadata VALUES('amp-one',1,100,'test/repo')");
+  db.run("INSERT INTO machines(id,orb,expected) VALUES('x','amp-one','delete')");
+  const copy = mkdtempSync(join(tmpdir(), "amp-history-"));
+  const other = new AmpJournal(copy);
+  try {
+    other.restoreHistory(join(dir, "amp.sqlite"));
+    other.restoreHistory(join(dir, "amp.sqlite"));
+    expect(other.all("SELECT thread FROM history")).toEqual([{ thread: "T-one" }]);
+    expect(other.one("SELECT repo FROM metadata")).toEqual({ repo: "test/repo" });
+    expect(other.controller).not.toBe(db.controller);
+    expect(other.inventory()).toEqual([]);
+  } finally {
+    other.close();
+    rmSync(copy, { recursive: true });
+  }
 });
 
 test("Amp refuses an unknown size before provisioning and suppresses provider error bodies", async () => {

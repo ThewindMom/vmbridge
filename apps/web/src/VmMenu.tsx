@@ -3,7 +3,7 @@ import type { Overview } from "@vmbridge/contracts";
 import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList, CommandShortcut } from "@/components/ui/command";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { vmRank, vmStatus, vmTitle } from "@/lib/vm-status";
-import { ProviderLogo } from "./brand.tsx";
+import { AmpLogo, ProviderLogo } from "./brand.tsx";
 
 // On a Mac, Ctrl+K deletes to the end of the line in a text field.
 const isMac = /Mac|iPhone|iPad/.test(navigator.userAgent);
@@ -43,7 +43,33 @@ export function VmMenu({ overview, onOpen }: { overview: Overview; onOpen: (id: 
         <Command>
           <CommandInput placeholder="Go to a VM" />
           <CommandList>
-            <CommandEmpty>{overview.vms.length ? "No VMs match." : "No VMs yet."}</CommandEmpty>
+            <CommandEmpty>{overview.vms.length || overview.amp?.orbs?.length ? "No VMs match." : "No VMs yet."}</CommandEmpty>
+            {open && !!overview.amp?.orbs?.length && (
+              <CommandGroup heading="Amp threads">
+                {overview.amp.orbs.map((vm) => {
+                  const thread = /^amp-([a-f\d-]{36})(?:-tools)?$/i.exec(vm.orb)?.[1];
+                  return (
+                    <CommandItem
+                      key={vm.id}
+                      value={`amp:${vm.id}`}
+                      keywords={[vm.orb, vm.title ?? "", vm.repo ?? "", vm.size ?? "", "Agent37", `T-${thread}`]}
+                      onSelect={() => {
+                        setOpen(false);
+                        window.open(
+                          thread ? `https://ampcode.com/threads/T-${thread}` : "/dashboard?view=accounts&tab=amp",
+                          "_blank",
+                          "noopener,noreferrer",
+                        );
+                      }}
+                    >
+                      <AmpLogo className="size-5" />
+                      <span className="min-w-0 truncate">{vm.title || vm.repo || vm.id}</span>
+                      <CommandShortcut className="shrink-0 tracking-normal">{vm.status} ↗</CommandShortcut>
+                    </CommandItem>
+                  );
+                })}
+              </CommandGroup>
+            )}
             <CommandGroup>
               {vms.map(({ vm, title }) => (
                 <CommandItem
@@ -59,7 +85,9 @@ export function VmMenu({ overview, onOpen }: { overview: Overview; onOpen: (id: 
                 >
                   <ProviderLogo id={vm.provider} className="size-5 rounded" />
                   <span className="min-w-0 truncate">{title}</span>
-                  <CommandShortcut className="shrink-0 tracking-normal group-data-selected/command-item:text-muted-foreground">{vmStatus(vm, Date.now()).label}</CommandShortcut>
+                  <CommandShortcut className="shrink-0 tracking-normal group-data-selected/command-item:text-muted-foreground">
+                    {vmStatus(vm, Date.now()).label}
+                  </CommandShortcut>
                 </CommandItem>
               ))}
             </CommandGroup>

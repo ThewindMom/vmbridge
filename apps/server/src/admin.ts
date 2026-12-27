@@ -37,7 +37,7 @@ import { testAddress } from "./connection-test.ts";
 import { connectedGitHubRepos, fetchGitHubAccount, fetchRepoFile, githubOwner, githubOwners, githubTokenFor, GitHubRejected, saveGitHubOwner, type PullRequests } from "./github.ts";
 import { type CapyControl, capyProviders, dockTokenSecret, isDockToken } from "./capy.ts";
 import type { AmpConnector } from "./bun/amp.ts";
-import { ampCatalog, ampCharges, ampSizes, ampHealth, ampMetrics, reviewAmp, reconcileAmp, listAmp } from "./amp.ts";
+import { ampCatalog, ampCharges, ampSizes, ampHealth, ampMetrics, reviewAmp, reconcileAmp, listAmp, checkAmpKey } from "./amp.ts";
 import type { Clients } from "./auth/clients.ts";
 import { FolderNotListed, message, providerValues, type Fleet, type Notice } from "./fleet.ts";
 import type { Hub } from "./gateway/hub.ts";
@@ -348,9 +348,7 @@ export class Admin {
           const result = await this.deps.amp.modelUsage(thread, from, to);
           if (!result) return json({ error: "Amp couldn’t find this thread. Its VM charges are still included." }, 404);
           const orb = `amp-${thread.slice(2)}`;
-          if (result.title)
-            db.run("INSERT INTO attribution(orb,title) VALUES(?,?) ON CONFLICT(orb) DO UPDATE SET title=excluded.title", orb, result.title);
-          return json({ ...result, repo: db.one<{ repo: string }>("SELECT repo FROM attribution WHERE orb=?", orb)?.repo });
+          return json({ ...result, repo: db.one<{ repo: string }>("SELECT coalesce((SELECT repo FROM attribution WHERE orb=?),(SELECT repo FROM metadata WHERE orb=?)) repo", orb,orb)?.repo });
         } catch {
           throw new BadRequest("Amp usage unavailable. Check CLI sign-in and thread access, then try again.");
         }
@@ -485,7 +483,8 @@ export class Admin {
     if ((path === "/amp/health" || path === "/amp/metrics") && method === "GET" && this.deps.amp) {
       const key = secrets.get("provider.agent37.apiKey");
       if (!key) throw new BadRequest("Connect Agent37 first.");
-      return json(path === "/amp/health" ? await ampHealth(key) : await ampMetrics(key, new URL(request.url).searchParams.get("id") ?? ""));
+      if(!this.deps.usage.amp) throw new BadRequest('Amp journal unavailable.');
+      return json(path === "/amp/health" ? await ampHealth(key) : await ampMetrics(key, new URL(request.url).searchParams.get("id") ?? "",this.deps.usage.amp));
     }
     if (path === "/amp/lifecycle" && this.deps.amp) {
       const { amp } = this.deps;
@@ -512,6 +511,15 @@ export class Admin {
       if (method === "POST") {
         const input = await body(request);
         const op = input.operation;
+        if(db && (op==='allowWake' || op==='cancelWake')) {
+          const id=text(input.id,'Instance ID');
+          const vm=db.inventory().find(row=>row.id===id);
+          if(!vm || vm.status!=='sleeping') throw new BadRequest('Choose a sleeping orb.');
+          if(op==='allowWake') db.run('INSERT OR REPLACE INTO wake_pass VALUES(?,?)',id,Date.now()+600000);
+          else db.run('DELETE FROM wake_pass WHERE id=?',id);
+          db.event(vm.orb,id,op==='allowWake'?'One budget wake allowed':'Budget wake cancelled');
+          return json(db.report(settings.get('ampSnapshots')));
+        }
         if (db && (op === "restore" || op === "cancel")) {
           const name = text(input.name, "Recovery copy");
           const copy = db.one<{ orb: string; status: string }>("SELECT orb,status FROM copies WHERE name=? AND kind='recovery'", name);
@@ -562,16 +570,22 @@ export class Admin {
       const key = secrets.get("provider.agent37.apiKey");
       if (!key) throw new BadRequest("Save an Agent37 key in Providers first.");
       if (method === "GET") {
-        const rows = await listAmp(key);
-        const month = this.deps.budget.vms();
         const db = this.deps.usage.amp;
-        const review = db?.report(false).review;
+        if(!db) throw new BadRequest('Amp journal unavailable.');
+        const rows = await listAmp(key,db);
+        const month = this.deps.budget.vms();
+        const review = db.report(false).review;
+        const inventory=new Map(db.inventory().map(row=>[row.id,row]));
         return json(
           rows.map((vm) => ({
             ...vm,
             month: month.get(`amp:${vm.id}`),
+            repo:inventory.get(vm.id)?.repo ?? undefined,
+            archived:db.one<{archived:number}>('SELECT archived FROM metadata WHERE orb=? AND checked>?',vm.orb.replace(/-tools$/,''),Date.now()-3600000)?.archived===1,
+            coldBoot:!!db.one('SELECT 1 FROM boots WHERE id=?',vm.id),
+            wakeUntil:db.one<{expires:number}>('SELECT expires FROM wake_pass WHERE id=? AND expires>?',vm.id,Date.now())?.expires,
             review: review?.find((r) => r.id === vm.id)?.reason,
-            title: db?.one<{ title: string }>("SELECT title FROM attribution WHERE orb=?", vm.orb.replace(/-tools$/, ""))?.title,
+            title:inventory.get(vm.id)?.title ?? undefined,
           })),
         );
       }
@@ -627,8 +641,12 @@ export class Admin {
           const value = (values as Record<string, unknown>)[field.key];
           if (value === undefined) continue;
           if (value !== null && typeof value !== "string") throw new BadRequest(`${field.label} must be text.`);
-          if (id === "agent37" && field.key === "apiKey" && value === null && this.deps.amp && this.deps.amp.state !== "off") {
-            throw new BadRequest("Disconnect Amp before clearing the Agent37 key.");
+          if (id === "agent37" && field.key === "apiKey" && this.deps.usage.amp && value?.trim()!==secrets.get('provider.agent37.apiKey')) {
+            const db=this.deps.usage.amp;
+            if((value===null || value.trim()) && db.one('SELECT 1 FROM jobs WHERE until_ms>?',Date.now())) throw new BadRequest('Wait for the current Amp job to finish.');
+            const held=db.one('SELECT 1 FROM machines UNION ALL SELECT 1 FROM copies');
+            if(value===null && (held || (this.deps.amp && this.deps.amp.state!=='off'))) throw new BadRequest('Disconnect Amp and resolve its orbs and copies first.');
+            if(value?.trim() && held && !(await checkAmpKey(value.trim(),db).catch(()=>false))) throw new BadRequest('The new key must reach every Amp instance and snapshot.');
           }
           if (id === "instabox" && field.key === "template" && value?.trim() && !field.options?.some((option) => option.value === value.trim())) {
             throw new BadRequest("Pick one of Instabox's templates.");
@@ -721,7 +739,7 @@ export class Admin {
       }
       // VMs already on the provider keep running. Only new VMs stop going there.
       if (!action && method === "DELETE") {
-        if (id === "agent37" && this.deps.amp && this.deps.amp.state !== "off") throw new BadRequest("Disconnect Amp before removing Agent37.");
+        if (id === "agent37" && this.deps.amp && (this.deps.amp.state !== "off" || this.deps.usage.amp?.one('SELECT 1 FROM machines UNION ALL SELECT 1 FROM copies'))) throw new BadRequest("Disconnect Amp and resolve its orbs and copies before removing Agent37.");
         const remaining = settings.get("providers").filter((entry) => entry !== id);
         settings.set("providers", remaining);
         // Its base snapshots are billed until deleted, so a failure stays on the provider in Accounts.
@@ -1595,7 +1613,7 @@ export class Admin {
       budget: this.deps.budget.status(),
       notifications: this.deps.notifications.address(),
       capy: this.capyInfo(),
-      amp: this.deps.amp && { state: this.deps.amp.state, hasKey: secrets.has("provider.agent37.apiKey") },
+      amp: this.deps.amp && { state: this.deps.amp.state, hasKey: secrets.has("provider.agent37.apiKey"), orbs:this.deps.usage.amp?.inventory() },
     };
   }
 

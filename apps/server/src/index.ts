@@ -284,6 +284,10 @@ async function serveBridge(options: StartOptions, publicUrl: string | null, dir:
   const capy = new CapyConnector({ secrets, traffic, fleet, sandboxes: capySandboxes, dir });
   const journal = (usage.amp = new AmpJournal(dir));
   const amp = new AmpConnector(dir, secrets, () => fleet.emit("changed"));
+  const ampNotice=(tag:string,title:string,body:string)=>{
+    fleet.emit('notice',{tag,title,body});
+    bridge.notifications.amp(tag,title,body);
+  };
   let cursor = 0;
   let lastState = amp.state;
   const ampEvents = (initial = false) => {
@@ -291,7 +295,7 @@ async function serveBridge(options: StartOptions, publicUrl: string | null, dir:
       lastState = amp.state;
       traffic.record({ kind: "system", operation: `Amp connector ${amp.state}`, status: amp.state === "failed" ? "error" : "ok" });
       if (amp.state === "failed")
-        fleet.emit("notice", { tag: "amp-connector", title: "Amp disconnected", body: "VM Bridge will retry. Check Accounts → Amp." });
+        ampNotice('amp-connector','Amp disconnected','VM Bridge will retry. Check Accounts → Amp.');
     }
     const rows = journal.all<{ seq: number; at: number; orb: string; id: string; action: string; ms: number | null }>(
       "SELECT e.rowid seq,e.*,t.ms FROM events e LEFT JOIN timing t ON t.event=e.rowid WHERE e.rowid>? ORDER BY e.rowid",
@@ -312,7 +316,7 @@ async function serveBridge(options: StartOptions, publicUrl: string | null, dir:
         row.at,
       );
       if (failure && !initial)
-        fleet.emit("notice", { tag: `amp-${row.orb}`, title: `Amp: ${row.action}`, body: `${row.id || row.orb} · Check Accounts → Amp.` });
+        ampNotice(`amp-${row.orb}`,`Amp: ${row.action}`,`${row.id || row.orb} · Check Accounts → Amp.`);
     }
     if (rows.length && !initial) fleet.emit("changed");
   };
@@ -449,6 +453,7 @@ async function serveBridge(options: StartOptions, publicUrl: string | null, dir:
   void tunnel.apply();
   void capySandboxes.clearUnfinished().then(() => (stopping ? undefined : capy.apply()));
   amp.start();
+  if(secrets.has('amp.providerToken')) void amp.syncHistory().catch(()=>console.error('Amp history unavailable.'));
 
   // Installed local skills and instructions files follow edits on this machine. Reading a few small files is cheaper than watching them reliably.
   skills.instructions.refresh();
@@ -480,6 +485,7 @@ async function serveBridge(options: StartOptions, publicUrl: string | null, dir:
   if (compiled) void release.job.run();
   const stopJobs = runJobs([
     {name:"Amp dispatch events",everyMs:2000,run:async()=>ampEvents()},
+    {name:'Amp history',everyMs:120000,run:async()=>{if(amp.state==='connected') await amp.syncHistory();}},
     ...bridgeJobs({ hub, linkedTasks, fleet, boat, stats, openCodeSessions, usage, budget, facts, traffic }),
     localSkills,
     { name: "Capy sandboxes", everyMs: 120_000, run: () => capySandboxes.maintain(capy.status().state === "running") },

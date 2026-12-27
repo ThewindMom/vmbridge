@@ -70,7 +70,10 @@ export function vmRoutes(deps: Deps) {
     const { method } = request;
     const { pathname, searchParams } = new URL(request.url);
     if (pathname === vmsPath) {
-      if (method === "GET") return Response.json({ vms: listed(), capy: overview().capy?.sandboxes ?? [] });
+      if (method === "GET") {
+        const {capy,amp}=overview();
+        return Response.json({vms:listed(),capy:capy?.sandboxes??[],...(amp?.orbs?.length && {amp:amp.orbs})});
+      }
       if (method !== "POST") return new Response("Method Not Allowed", { status: 405 });
       const choice = vmChoice(await body(request));
       return jsonLines<VmActionEvent>(request, async (send) => {

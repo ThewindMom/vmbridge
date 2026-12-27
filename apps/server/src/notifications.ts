@@ -203,6 +203,17 @@ export class Notifications {
   }
 
   /** Sends one message now, and fails with what went wrong. */
+  private ampSent=new Map<string,number>();
+  amp(tag:string,title:string,text:string) {
+    const saved=this.saved();
+    if(!saved || this.closed) return;
+    const now=Date.now();
+    for(const [key,at] of this.ampSent) if(now-at>=600000) this.ampSent.delete(key);
+    if(this.ampSent.has(tag+title)) return;
+    this.ampSent.set(tag+title,now);
+    void post(saved,{title:line(title),text:line(text),urgent:true}).catch(()=>this.traffic.record({kind:'system',operation:'Send Amp notification',status:'error'}));
+  }
+
   async test() {
     const saved = this.saved();
     if (!saved) throw new Error("Save an address first.");

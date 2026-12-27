@@ -16,9 +16,11 @@ pub fn create(provider: Option<&str>) -> Call {
 
 pub fn list(state: &State, overview: &Overview, now: i64) -> El {
     let sandboxes = overview.sandboxes();
+    let orbs = overview.amp.as_ref().map(|amp| amp.orbs.as_slice()).unwrap_or_default();
     let awake = overview.vms.iter().filter(|vm| vm.state.awake()).count()
+        + orbs.iter().filter(|orb| orb.status == "running").count()
         + sandboxes.iter().filter(|sandbox| sandbox.state == CapyState::Running).count();
-    let total = overview.vms.len() + sandboxes.len();
+    let total = overview.vms.len() + sandboxes.len() + orbs.len();
     let summary = if total == 0 { "No VMs".into() } else { format!("{awake} of {} awake", count(total, "VM")) };
     let spent = row()
         .child(moves::rolling(
@@ -42,6 +44,14 @@ pub fn list(state: &State, overview: &Overview, now: i64) -> El {
     vms.sort_by_key(|vm| (rank(vm), std::cmp::Reverse(vm.last_activity_at)));
     let mut cards: Vec<(u8, El)> = vms.into_iter().map(|vm| (rank(vm), card(state, overview, vm, now))).collect();
     cards.extend(sandboxes.iter().map(|sandbox| (if sandbox.state == CapyState::Running { 1 } else { 4 }, capy_card(state, sandbox))));
+    for orb in orbs {
+        let names = col().grow(1.0).min_w(0.0).gap(2.0)
+            .child(say(orb.title.as_deref().unwrap_or(&orb.id), STRONG, kit::foreground()).truncate())
+            .child(say(format!("Amp · {} · {}", orb.size.as_deref().unwrap_or("Agent37"), orb.status), SMALL, kit::muted_text()).truncate());
+        let card = row().key(format!("amp-{}", orb.id)).items_center().gap(12.0).px(14.0).py(14.0)
+            .radius(12.0).fill(kit::card()).border(1.0, kit::line()).child(kit::logo(state, "agent37", 36.0)).child(names);
+        cards.push((if orb.status == "running" { 1 } else { 4 }, card));
+    }
     cards.sort_by_key(|(rank, _)| *rank);
     col()
         .gap(12.0)

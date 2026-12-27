@@ -18,6 +18,7 @@ const labels = { off: "Off", connecting: "Connecting", connected: "Connected", f
 
 export function Amp({ state, added, onProviders }: { state: AmpState; added: boolean; onProviders: () => void }) {
   const [token, setToken] = useState("");
+  const [health,setHealth]=useState<AmpHealth|null>();
   const action = useAction();
   return (
     <>
@@ -52,8 +53,8 @@ export function Amp({ state, added, onProviders }: { state: AmpState; added: boo
         )}
         {action.error && <FieldError>{action.error}</FieldError>}
       </Section>
-      <SizePicker />
-      {added && <Orbs />}
+      <SizePicker health={added ? health : undefined} />
+      {added && <Orbs health={health} setHealth={setHealth} />}
     </>
   );
 }
@@ -62,7 +63,7 @@ const tiers = { default: "Default", vm: "VM", performance: "Performance" };
 const dollars = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
 const monthly = (hourly: number) => dollars.format(hourly * hoursPerMonth);
 
-function SizePicker() {
+function SizePicker({health}:{health?:AmpHealth|null}) {
   const [catalog, setCatalog] = useState<AmpSizes>();
   const [picked, pick] = useState<string>();
   const [filter, setFilter] = useState<string>();
@@ -84,6 +85,10 @@ function SizePicker() {
   return (
     <Section title="Orb size" actions={<Badge variant="secondary">Fallback: {fallback}</Badge>}>
       <p className="text-sm text-muted-foreground">VM Bridge uses this size for new orbs only when Amp sends no type. Existing orbs keep their size.</p>
+      {health && <p className="text-sm" role="status">{Math.max(0,health.limit-health.used)} GB available · {health.instances} of {health.instanceLimit} instances in use.
+        {!health.templateReady && ' Check the amp-orb template and entrypoint.'}
+        {health.instances>=health.instanceLimit && ' Instance limit reached.'}
+        {health.pastDue && ' Payment overdue.'}</p>}
       <div className="flex flex-col gap-3">
         <div className="flex flex-wrap gap-1" role="group" aria-label="Filter sizes">
           {Object.entries({ ...tiers, all: "All" }).map(([key, label]) => (
@@ -109,7 +114,9 @@ function SizePicker() {
                 </span>
                 <span className="hidden @lg:block">{rate(size.runningHourly)}</span>
                 <span>{monthly(size.runningHourly)}</span><span className="text-muted-foreground">{monthly(size.asleepHourly)}</span>
-                <span className="col-span-full pl-6.5 text-left text-xs text-muted-foreground">{size.cpu} vCPU · {size.memory} GB RAM · {size.disk} GB disk</span>
+                <span className="col-span-full pl-6.5 text-left text-xs text-muted-foreground">{size.cpu} vCPU · {size.memory} GB RAM · {size.disk} GB disk
+                  {health && size.memory>health.limit-health.used && <span className="text-destructive"> · {size.memory>health.limit?'Above account limit':'Not enough free RAM'}</span>}
+                </span>
               </label>
             ))}
           </RadioGroup>
@@ -124,7 +131,7 @@ function SizePicker() {
         {selected !== saved && (
           <div className="flex flex-wrap items-center justify-between gap-3">
             <p className="text-sm" aria-live="polite">{selected.name} costs {monthly(Math.abs(delta))} {delta < 0 ? "less" : "more"} per month running than {fallback}.</p>
-            <Button disabled={action.busy} onClick={() => void action.run(async () => {
+            <Button disabled={action.busy || (!!health && selected.memory>health.limit)} onClick={() => void action.run(async () => {
               const next = await api<{ fallback: string }>("/amp/sizes", { method: "PUT", body: { fallback: selected.name } });
               setCatalog({ sizes, fallback: next.fallback });
             })}>Save fallback</Button>
@@ -136,14 +143,14 @@ function SizePicker() {
   );
 }
 
-function Orbs() {
-  const [health, setHealth] = useState<AmpHealth | null>();
+function Orbs({health,setHealth}:{health?:AmpHealth|null;setHealth:(health:AmpHealth|null)=>void}) {
   const [rows, setRows] = useState<AmpOrb[] | null>(null);
   const [report, setReport] = useState<AmpLifecycle | null>();
   const action = useAction();
   const change = (method: string, body: object) =>
     void action.run(async () => {
       setReport(await api<AmpLifecycle>("/amp/lifecycle", { method, body }));
+      refresh(value=>value+1);
     });
   const [error, setError] = useState(false);
   const [revision, refresh] = useState(0);
@@ -209,7 +216,7 @@ function Orbs() {
           <p className="text-sm text-muted-foreground">No orbs yet. Choose this provider in Amp when you start a thread.</p>
         ) : (
           <>
-            {rows.map(({ id, orb, size, resources, status, hourly }) => (
+            {rows.map(({ id, orb, size, resources, status, hourly,wakeUntil,archived,coldBoot }) => (
               <Item key={id} variant="outline" className="max-sm:flex-col max-sm:items-stretch">
                 <ItemContent className="min-w-0">
                   <ItemTitle className="max-w-full break-all">{orb}</ItemTitle>
@@ -217,7 +224,12 @@ function Orbs() {
                     {size ?? "Unknown size"}
                     {resources && ` · ${resources.cpu} vCPU · ${resources.memory} GB RAM · ${resources.disk} GB disk`}
                   </p>
-                  <p className="text-xs text-muted-foreground">Instance {id}</p>
+                  <p className="text-xs text-muted-foreground">Instance {id}{archived && ' · Archived'}{coldBoot && ' · Cold boot recorded'}</p>
+                  {['sleeping','stopped'].includes(status) && (wakeUntil && wakeUntil>Date.now() ?
+                    <Button className="self-start" size="sm" variant="outline" disabled={action.busy} onClick={()=>change('POST',{operation:'cancelWake',id})}>Cancel wake exception · expires {new Date(wakeUntil).toLocaleTimeString()}</Button> :
+                    <ConfirmButton className="self-start text-foreground" label="Allow one over-budget wake" title="Allow a billable wake?" disabled={action.busy} onConfirm={()=>change('POST',{operation:'allowWake',id})}>
+                      <span className="text-foreground">For 10 minutes, the next over-budget wake of {id} can run. Amp may use it to save Git work before cleanup. An ordinary resume can also use it. This does not start the machine.</span>
+                    </ConfirmButton>)}
                   {report && ["running", "sleeping", "stopped"].includes(status) && (
                     <ConfirmButton
                       className="self-start text-foreground"

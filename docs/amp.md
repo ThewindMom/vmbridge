@@ -31,8 +31,14 @@ two connectors with the same token. Cloudflare Workers cannot run the CLI.
 
 **Connected** means the local CLI's `/readyz` endpoint reports a connection to Amp. It does not verify the
 template or guarantee that an orb will boot. **Refresh** lists VM Bridge's Amp orbs in Agent37, even when
-the connector is off. The rates are estimates at standard prices, before account discounts. This inventory
-is separate from VM Bridge's managed fleet and budget. Disconnecting forgets the token without deleting orbs.
+the connector is off. The rates are estimates at standard prices, before account discounts. The budget
+includes these estimates. Disconnecting forgets the token without deleting orbs. After two minutes of
+failed readiness checks, VM Bridge restarts the connector when no dispatch job is active. Failures go to
+the configured notification address, at most once per failure type and orb every ten minutes.
+
+`vmbridge amp doctor` checks template, capacity, wallet and last inventory scan. `vmbridge ls`, paired
+device inventory and the Mac menu show the last observed orbs. Generic VM actions and `ls --json` remain
+limited to ordinary VMs. Use Ctrl+K (Cmd+K on Mac) to find a thread by title, ID or repository.
 
 ## Lifecycle and costs
 
@@ -43,8 +49,21 @@ bootstrap on each spawn. To change sizes use **Change Orb** in Amp. This replace
 resizing it in place. The provider does not support custom images.
 
 Sleeping orbs still bill for disk. Deleting a thread or enabling Amp's **Idle Orb Cleanup** sends a delete job.
-Stopping the connector does not remove or pause instances. If setup fails after provisioning, check the list
-and the Agent37 dashboard for billable instances. A background process ID confirms launch, not Amp connectivity.
+New machines and existing orbs on their next wake use a 30-minute Agent37 auto-sleep fallback with URL
+auto-wake disabled. Outbound work alone does not reset it. While connected, VM Bridge sends a command to
+each tracked running orb every two minutes. The command also reads the GitHub owner/name from the primary
+checkout. Manual assignment in Usage takes precedence. A prolonged outage can pause active work. No
+timeout deletes files. Failed fresh launches are removed before bootstrap acknowledgement; failed resumes
+keep their disks. A background process ID confirms launch, not Amp connectivity.
+
+When the monthly stop is enabled, it blocks new starts and wakes. Amp does not distinguish cleanup from
+ordinary wakes. If Git saving is blocked, **Allow one over-budget wake** in Accounts → Amp authorizes
+one billable wake of that instance for ten minutes. It neither starts it nor limits how long it can run.
+An ordinary wake can consume the exception. Pause and deletion never need it.
+
+The signed-in local Amp CLI checks archive status and saves daily model reports for recent activity.
+If a thread later disappears, Usage labels available non-overlapping reports as potentially incomplete.
+Requests are not counted as agent turns. A missing report does not mean zero spend.
 
 In [Amp provider settings](https://ampcode.com/settings/orbs), edit the provider to register the size names
 shown in **Accounts → Amp → Set up sizes and idle cleanup**. The provider's default type is independent of
@@ -59,9 +78,23 @@ While the provider runs, VM Bridge compares Agent37 with its local `amp.sqlite` 
 every two minutes. Refresh the Amp tab to see the last scan and recent events. A missing local record can
 mean an orb predates the journal. Check the thread and instance ID before acting. The scan cannot tell
 whether a thread still exists in Amp. It never deletes machines based on inactivity or an inventory mismatch.
-Only an Amp delete job can start retries. The connector retries up to five times for the original instance
+Only an Amp delete job or a failed fresh launch can start retries. The connector retries up to five times for the original instance
 after rechecking ownership. A new spawn or pause cancels the pending deletion. Keep one provider per data
 directory and Agent37 workspace. Keep the journal when moving the controller.
+
+Each journal owns a unique controller label. Legacy labels require a matching local machine record or
+explicit adoption. Rotate keys only within the same Agent37 account: the replacement must see all tracked
+machines and private copies. A missing machine remains in estimates until reviewed or explicitly deleted.
+
+`vmbridge backup` includes the journal. Protect the archive like a credential. To recover a **missing**
+journal, stop VM Bridge and any foreground provider, verify that the original controller is offline and
+extract `amp.sqlite` to a separate private directory. With the correct Agent37 account already configured,
+run `vmbridge amp recover-journal /path/to/amp.sqlite`. It refuses to overwrite a journal or accept a
+machine or snapshot identity mismatch. It clears outstanding jobs, deletion retries, retention, one-time
+wakes and recovery selections. Restart VM Bridge, run `vmbridge amp doctor`, review newer machines and
+reconfigure retention. Never run two copies of the same controller. To import only missing closed usage,
+model reports and attribution into an existing journal, use `vmbridge amp restore-history /path/to/amp.sqlite`.
+Neither operation restores the main fleet database or changes provider resources.
 
 **Project snapshots** are off by default. Enable them only if everyone who can use the project snapshot
 may read the entire setup disk, including credentials. When Amp requests a snapshot on pause, VM Bridge

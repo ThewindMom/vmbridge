@@ -3,6 +3,7 @@
 import { createInterface } from "node:readline/promises";
 import { deleteLoss, releaseWarning, type CapySandbox, type DeviceVm, type VmActionEvent, type VmState } from "@vmbridge/contracts";
 import { jsonLines } from "./json-lines.ts";
+import type { AmpInventory } from "@vmbridge/contracts";
 import { ask, Refused } from "./sign-in.ts";
 
 const path = "/api/vmbridge/vms";
@@ -32,11 +33,12 @@ export function table(rows: string[][]) {
 }
 
 /** Capy's VMs come last: no command here acts on them. */
-export function vmTable(vms: DeviceVm[], capy: CapySandbox[] = []) {
+export function vmTable(vms: DeviceVm[], capy: CapySandbox[] = [],amp:AmpInventory=[]) {
   return table([
     ["NAME", "STATE", "PROVIDER", "SIZE", "REPOSITORIES", "ID"],
     ...vms.map((vm) => [vm.name, states[vm.state], vm.providerLabel, vm.sizeLabel, vm.projects.map(({ title }) => title).join(", ") || "-", vm.id]),
     ...capy.map(({ name, state, providerLabel, sizeLabel, id }) => [name, state === "running" ? "online" : state, providerLabel, sizeLabel, "managed by Capy", id]),
+    ...amp.map(vm=>[vm.title || vm.orb,vm.status,'Agent37',vm.size??'-',vm.repo || 'managed by Amp',vm.id]),
   ]);
 }
 
@@ -99,9 +101,9 @@ const stillRunning = (running: string[], vm: string, action: string) =>
 export async function listVms({ json }: VmOptions) {
   const { response } = await ask(path, { method: "GET" });
   // Older versions of VM Bridge send no `capy`.
-  const { vms, capy = [] } = (await response.json()) as { vms: DeviceVm[]; capy?: CapySandbox[] };
+  const { vms, capy = [],amp=[] } = (await response.json()) as { vms: DeviceVm[]; capy?: CapySandbox[];amp?:AmpInventory };
   if (json) return console.log(JSON.stringify(vms, null, 2));
-  console.log(vms.length + capy.length ? vmTable(vms, capy).join("\n") : "No VMs yet. Make one with `vb new`.");
+  console.log(vms.length + capy.length + amp.length ? vmTable(vms, capy,amp).join("\n") : "No VMs yet. Make one with `vb new`.");
 }
 
 export async function newVm(choice: { provider?: string; size?: string }, options: VmOptions) {

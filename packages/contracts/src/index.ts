@@ -319,6 +319,10 @@ export interface CloudflareInfo {
 }
 
 export interface AmpOrb {
+  archived?: boolean;
+  coldBoot?: boolean;
+  repo?: string;
+  wakeUntil?: number;
   month?: Estimate;
   review?: string;
   title?: string;
@@ -333,7 +337,8 @@ export interface AmpOrb {
 export type AmpState = "off" | "connecting" | "connected" | "failed";
 
 export type AmpRetention = { days: number; count: number; usd: number };
-export type AmpHealth = { balance: number; limit: number; used: number; pastDue: boolean };
+export type AmpHealth = { balance: number; limit: number; used: number; pastDue: boolean; templateReady:boolean; instances:number; instanceLimit:number };
+export type AmpInventory = {id:string;orb:string;status:string;size:string|null;title:string|null;repo:string|null}[];
 export type AmpMetrics = { label: string; last: number; peak: number; limit: number; at: number }[];
 
 export interface AmpLifecycle {
@@ -1072,7 +1077,7 @@ export interface Overview {
   notifications: NotificationAddress | null;
   /** Null where VM Bridge cannot run Capy's connector, on Cloudflare Workers. */
   capy: CapyInfo | null;
-  amp?: { state: AmpState; hasKey: boolean };
+  amp?: { state: AmpState; hasKey: boolean; orbs?:AmpInventory };
 }
 
 export const notificationKinds = ["ntfy", "slack", "webhook"] as const;
@@ -1280,6 +1285,7 @@ export interface AgentActivity {
 }
 
 export interface AmpModelUsage {
+  savedThrough?:number;
   repo?: string;
   title?: string;
   breakdown?: { model: string; requests: number; input: number; output: number }[];

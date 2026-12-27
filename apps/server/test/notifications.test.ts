@@ -86,6 +86,16 @@ const done = (run = "r1") => thread({ status: "completed", latestRunId: run });
 const asking = (id: string, kind = "command_execution_approval") => thread({ status: "running", activeRunId: "r1", latestRunId: "r1", pendingRuntimeRequest: { id, kind } });
 
 describe("what each kind of address gets", () => {
+  test('Amp suppresses repeated alerts for one failure but reports a different failure',async()=>{
+    const server=standIn();
+    const {notifications}=await open();
+    notifications.save('webhook',server.origin+'/hook');
+    notifications.amp('orb','Spawn failed','Check Amp');
+    notifications.amp('orb','Spawn failed','Check Amp');
+    notifications.amp('orb','Pause failed','Check Amp');
+    await until(()=>server.received.length>=2);
+    expect(server.received.map(r=>r.body.title).sort()).toEqual(['Pause failed','Spawn failed']);
+  });
   /** Saves `path` on a stand-in as the address and has a thread ask for an approval. */
   async function send(kind: NotificationKind, path: string, title = "Fix login") {
     const server = standIn();

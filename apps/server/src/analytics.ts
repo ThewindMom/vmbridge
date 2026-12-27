@@ -104,6 +104,7 @@ export function analyticsReport(
   };
 
   // VM time, split at midnights.
+  const repoTurns = new Map<string, { threads: Set<string>; turns: number }>();
   const sizes = new Map<string, { provider: PastProviderId; size: VmSize; vms: Set<string>; awakeMs: number }>();
   for (const interval of usage.intervals(from, to, now)) {
     const sizeKey = `${interval.provider}:${interval.size}`;
@@ -111,6 +112,11 @@ export function analyticsReport(
     sizes.set(sizeKey, size);
     size.vms.add(interval.vmId);
     if (interval.state === "awake") size.awakeMs += interval.endedAt - interval.startedAt;
+    if(interval.amp?.threadId && interval.state==='awake') for(const repo of interval.repos) {
+      const entry=repoTurns.get(repo) ?? {threads:new Set<string>(),turns:0};
+      entry.threads.add(interval.amp.threadId);
+      repoTurns.set(repo,entry);
+    }
 
     for (let index = dayIndex(interval.startedAt); index < days.length; index++) {
       const day = days[index]!;
@@ -153,7 +159,6 @@ export function analyticsReport(
   }
 
   const turns = store.turns(from, to);
-  const repoTurns = new Map<string, { threads: Set<string>; turns: number }>();
   const agentTurns = new Map<string, AgentActivity & { threadIds: Set<string> }>();
   for (const turn of turns) {
     const day = days[dayIndex(turn.at)]!;

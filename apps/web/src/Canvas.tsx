@@ -404,12 +404,14 @@ function AmpCard({ data: { orb, index, leaving, stale } }: NodeProps<AmpNode>) {
       <div className="flex items-center gap-3 p-3.5">
         <ProviderLogo id="agent37" className="size-9 rounded-lg" />
         <div className="min-w-0 flex-1">
-          <div className="truncate font-medium" title={orb.orb}>Amp · {size ?? "Unknown size"}</div>
-          <div className="truncate text-xs text-muted-foreground">Agent37 · {id}</div>
+          <div className="truncate font-medium" title={orb.title || orb.orb}>{orb.title || orb.repo || `Amp · ${size ?? 'Unknown size'}`}</div>
+          <div className="truncate text-xs text-muted-foreground">Agent37 · {id}{(orb.title || orb.repo) && ` · ${size}`}</div>
         </div>
-        <span className="text-[13px] tabular-nums" title="Estimated hourly cost at Agent37’s standard rates">{stale ? "—" : rate(hourly)}</span>
       </div>
       {resources && <div className="px-3.5 pb-3 text-xs text-muted-foreground">{resources.cpu} vCPU · {resources.memory} GB RAM · {resources.disk} GB disk</div>}
+      <div className="px-3.5 pb-3 text-[13px] tabular-nums" title="Estimated cost at Agent37’s standard rates">{stale ? "—" : rate(hourly)}{orb.month && ` · $${orb.month.amount.toFixed(3)} this month`}</div>
+      {(orb.repo || orb.archived || orb.coldBoot) && <div className="truncate px-3.5 pb-3 text-xs text-muted-foreground" title={orb.repo}>{[orb.repo,orb.archived && 'Archived',orb.coldBoot && 'Cold boot'].filter(Boolean).join(' · ')}</div>}
+      {orb.review && <div className="px-3.5 pb-3 text-xs text-destructive">{orb.review}</div>}
       <div className="flex items-center justify-between gap-2 border-t px-3.5 py-2.5">
         <StatusDot dot={dot} text={asleep ? "text-muted-foreground" : "text-foreground"} className="capitalize">{stale ? "Status unavailable" : status}</StatusDot>
         {thread && (

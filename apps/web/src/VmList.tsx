@@ -122,7 +122,7 @@ export const VmList = memo(function VmList({
         (id === "needs-you" ? vm.review || vm.status === "error" : id === "awake" ? vm.status === "running" : ["sleeping", "stopped"].includes(vm.status)),
     );
   const visible = filtered(filter).filter((vm) =>
-    ["Amp Agent37", vm.id, vm.title, vm.size, vm.orb, vm.orb.replace(/^amp-/, "T-"), vm.status].join(" ").toLowerCase().includes(needle),
+    ["Amp Agent37", vm.id, vm.title, vm.repo, vm.archived && 'Archived', vm.size, vm.orb, vm.orb.replace(/^amp-/, "T-"), vm.status].join(" ").toLowerCase().includes(needle),
   );
   const count = (id: VmFilter) => overview.vms.filter(vmFilters[id].match).length + sandboxes.filter(capyFilters[id]).length + filtered(id).length;
   const total = count("all");
@@ -349,6 +349,7 @@ function AmpRow({ vm }: { vm: AmpOrb }) {
         <div className="space-y-2 bg-muted/30 px-5 py-4 text-xs">
           <p className="break-all">
             {vm.orb} · {vm.status} · {rate(vm.hourly)} {vm.month && `· ${money(vm.month)} this month`}
+            {vm.repo && ` · ${vm.repo}`}{vm.archived && ' · Archived'}{vm.coldBoot && ' · Memory was not restored on wake'}
           </p>
           {thread && (
             <a className="inline-block underline" target="_blank" rel="noreferrer" href={`https://ampcode.com/threads/T-${thread}`}>
