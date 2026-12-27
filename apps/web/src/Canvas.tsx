@@ -17,7 +17,7 @@ import {
 } from "@xyflow/react";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { Add01Icon, Alert02Icon, ArrowDataTransferHorizontalIcon, Cancel01Icon, CenterFocusIcon, DashboardSquare01Icon, Delete02Icon, InformationCircleIcon, LaptopIcon, Message01Icon, Moon02Icon, PowerIcon, ZoomInIcon, ZoomOutIcon } from "@hugeicons/core-free-icons";
-import type { BridgeUpdate, CapyInfo, CapySandbox, ClientInfo, GpuStats, Overview, ProjectInfo, ProviderId, SessionAgent, TrafficEvent, Usage, VmInfo, VmSize, VmStats } from "@vmbridge/contracts";
+import type { AmpOrb, AmpState, BridgeUpdate, CapyInfo, CapySandbox, ClientInfo, GpuStats, Overview, ProjectInfo, ProviderId, SessionAgent, TrafficEvent, Usage, VmInfo, VmSize, VmStats } from "@vmbridge/contracts";
 import {
   ContextMenu,
   ContextMenuContent,
@@ -44,8 +44,8 @@ import { sinceText } from "@/lib/devices";
 import { cn } from "@/lib/utils";
 import { actionLabel, canMove, canSleep, costNow, isAwake, moving, onDemandPrice, removeLabel, sleepAction, startAction, vmStatus, vmSubtitle, vmTitle, type VmAction } from "@/lib/vm-status";
 import { ago, api, useTick } from "./api.ts";
-import { CapyLogo, Logo, ProjectIcon, ProviderLogo } from "./brand.tsx";
-import { hasSizes, SizeOption } from "./price.tsx";
+import { AmpLogo, CapyLogo, Logo, ProjectIcon, ProviderLogo } from "./brand.tsx";
+import { hasSizes, rate, SizeOption } from "./price.tsx";
 import { CopyButton } from "./CopyButton.tsx";
 import { DistrustButton, DistrustItem } from "./Distrust.tsx";
 import { VmLogsLink } from "./Logs.tsx";
@@ -82,7 +82,9 @@ const delay = (ms: number) => ({ "--delay": `${ms}ms` }) as CSSProperties;
 
 type DeviceNode = Node<{ client: ClientInfo; index: number }, "device">;
 type CapySourceNode = Node<{ state: CapyInfo["state"]; index: number }, "capy-source">;
-type BridgeNode = Node<{ overview: Overview }, "bridge">;
+type AmpSourceNode = Node<{ state: AmpState; index: number; stale: boolean }, "amp-source">;
+type AmpNode = Node<{ orb: AmpOrb; index: number; leaving: boolean; stale: boolean }, "amp">;
+type BridgeNode = Node<{ overview: Overview; hasAmp: boolean }, "bridge">;
 type VmNode = Node<{ vm: VmInfo; projects: ProjectInfo[]; selected: boolean; index: number; leaving: boolean }, "vm">;
 type CapyNode = Node<{ sandbox: CapySandbox; index: number; leaving: boolean }, "capy">;
 type EmptyNode = Node<{ label: string }, "empty">;
@@ -109,7 +111,7 @@ const stackedWidth = 348;
 /** Where the bridge's connections leave and arrive when stacked: near its left edge. */
 const stackedHandle = { left: 20 };
 
-/** What requests come from: a device, or Capy. */
+/** What requests come from: a device, Capy or Amp. */
 function SourceCard({ name, icon, index, children }: { name: string; icon: ReactNode; index: number; children: ReactNode }) {
   return (
     <div className="node-in flex w-64 items-center gap-3 rounded-xl border bg-card p-3.5" style={delay(landing.device(index))}>
@@ -151,6 +153,15 @@ function CapySourceCard({ data: { state, index } }: NodeProps<CapySourceNode>) {
   );
 }
 
+function AmpSourceCard({ data: { state, index, stale } }: NodeProps<AmpSourceNode>) {
+  return (
+    <SourceCard name="Amp" icon={<AmpLogo className="size-6" />} index={index}>
+      {state === "connected" ? connected : <div className="text-[13px] text-muted-foreground">{state === "connecting" ? "Connecting" : state === "failed" ? "Connection failed" : "Disconnected"}</div>}
+      {stale && <div role="status" className="text-xs text-warning">Can’t refresh Agent37 orbs</div>}
+    </SourceCard>
+  );
+}
+
 function BridgeCard({ data }: NodeProps<BridgeNode>) {
   const { overview } = data;
   const stacked = useContext(Stacked);
@@ -171,7 +182,7 @@ function BridgeCard({ data }: NodeProps<BridgeNode>) {
           <div className="text-xs text-muted-foreground">Only Amp fork releases can be installed here.</div>
         </div>
       )}
-      {overview.providers.length === 0 && <div className="border-t px-3.5 py-2.5 text-[13px] text-muted-foreground">No provider yet</div>}
+      {overview.providers.length === 0 && !data.hasAmp && <div className="border-t px-3.5 py-2.5 text-[13px] text-muted-foreground">No provider yet</div>}
       <Handle type="source" position={stacked ? Position.Bottom : Position.Right} style={stacked ? stackedHandle : undefined} isConnectable={false} className={hidden} />
     </div>
   );
@@ -382,6 +393,36 @@ function CapyCard({ data }: NodeProps<CapyNode>) {
   );
 }
 
+function AmpCard({ data: { orb, index, leaving, stale } }: NodeProps<AmpNode>) {
+  const { id, size, resources, hourly, status } = orb;
+  const thread = /^amp-([\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12})(?:-tools)?$/i.exec(orb.orb)?.[1];
+  const asleep = status === "sleeping" || status === "stopped";
+  const dot = stale ? "bg-warning" : status === "running" ? "bg-success" : asleep ? "bg-faint" : status === "failed" ? "bg-destructive" : "bg-primary";
+  return (
+    <div style={delay(landing.vm(index))} className={cn("w-[300px] rounded-xl border bg-card", leaving ? "node-out" : "node-in")}>
+      <Handle type="target" position={Position.Left} isConnectable={false} className={hidden} />
+      <div className="flex items-center gap-3 p-3.5">
+        <ProviderLogo id="agent37" className="size-9 rounded-lg" />
+        <div className="min-w-0 flex-1">
+          <div className="truncate font-medium" title={orb.orb}>Amp · {size ?? "Unknown size"}</div>
+          <div className="truncate text-xs text-muted-foreground">Agent37 · {id}</div>
+        </div>
+        <span className="text-[13px] tabular-nums" title="Estimated hourly cost at Agent37’s standard rates">{stale ? "—" : rate(hourly)}</span>
+      </div>
+      {resources && <div className="px-3.5 pb-3 text-xs text-muted-foreground">{resources.cpu} vCPU · {resources.memory} GB RAM · {resources.disk} GB disk</div>}
+      <div className="flex items-center justify-between gap-2 border-t px-3.5 py-2.5">
+        <StatusDot dot={dot} text={asleep ? "text-muted-foreground" : "text-foreground"} className="capitalize">{stale ? "Status unavailable" : status}</StatusDot>
+        {thread && (
+          <a className="nodrag nopan pointer-events-auto shrink-0 rounded-sm text-[13px] font-medium underline-offset-4 hover:underline focus-visible:outline-2"
+            href={`https://ampcode.com/threads/T-${thread}`} target="_blank" rel="noopener noreferrer" aria-label={`Open Amp thread for ${id} in a new tab`}>
+            Open thread ↗
+          </a>
+        )}
+      </div>
+    </div>
+  );
+}
+
 function EmptyCard({ data }: NodeProps<EmptyNode>) {
   return (
     <div className="flex w-64 items-center justify-center rounded-xl border border-dashed px-3 py-5 text-[13px] text-muted-foreground">
@@ -443,11 +484,11 @@ function FlowEdgeView({ id, sourceX, sourceY, targetX, targetY, sourcePosition, 
 }
 
 // Memoized, so moving one card renders only that one.
-const nodeTypes = { device: memo(DeviceCard), "capy-source": memo(CapySourceCard), bridge: memo(BridgeCard), vm: memo(VmCard), capy: memo(CapyCard), empty: memo(EmptyCard) };
+const nodeTypes = { device: memo(DeviceCard), "capy-source": memo(CapySourceCard), "amp-source": memo(AmpSourceCard), bridge: memo(BridgeCard), vm: memo(VmCard), capy: memo(CapyCard), amp: memo(AmpCard), empty: memo(EmptyCard) };
 const edgeTypes = { flow: FlowEdgeView };
 
 /** Before a card is measured. */
-const usualSizes = { device: { width: 256, height: 68 }, "capy-source": { width: 256, height: 68 }, bridge: { width: 288, height: 66 }, vm: { width: 300, height: 190 }, capy: { width: 300, height: 136 }, empty: { width: 256, height: 62 } };
+const usualSizes = { device: { width: 256, height: 68 }, "capy-source": { width: 256, height: 68 }, "amp-source": { width: 256, height: 68 }, bridge: { width: 288, height: 66 }, vm: { width: 300, height: 190 }, capy: { width: 300, height: 136 }, amp: { width: 300, height: 140 }, empty: { width: 256, height: 62 } };
 
 const movedKey = "vmbridge.canvas-moved";
 
@@ -544,6 +585,7 @@ function MakeRoom({ selected }: { selected: string | null }) {
 }
 
 const noSandboxes: CapySandbox[] = [];
+const noOrbs: AmpOrb[] = [];
 
 export function Canvas({
   overview,
@@ -575,6 +617,34 @@ export function Canvas({
   // A deleted VM's card stays while it shrinks away.
   const fleet = useList(overview.vms, (entry) => entry.id, 260);
   const capy = useList(overview.capy?.sandboxes ?? noSandboxes, (entry) => entry.id, 260);
+  const [inventory, setInventory] = useState<{ rows: AmpOrb[]; stale: boolean } | null>(null);
+  const hasKey = overview.amp?.hasKey;
+  useEffect(() => {
+    if (!hasKey) return setInventory(null);
+    let active = true;
+    let pending = false;
+    const refresh = async () => {
+      if (document.hidden || pending) return;
+      pending = true;
+      try {
+        const rows = await api<AmpOrb[]>("/amp");
+        if (active) setInventory({ rows, stale: false });
+      } catch {
+        if (active) setInventory((last) => ({ rows: last?.rows ?? noOrbs, stale: true }));
+      } finally {
+        pending = false;
+      }
+    };
+    void refresh();
+    const timer = setInterval(refresh, 15_000);
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      active = false;
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", refresh);
+    };
+  }, [hasKey]);
+  const orbs = useList(inventory?.rows ?? noOrbs, (entry) => entry.id, 260);
   const [settled, setSettled] = useState(false);
   useEffect(() => {
     const timer = setTimeout(() => setSettled(true), 900);
@@ -598,7 +668,9 @@ export function Canvas({
     const wires: (FlowEdge & { data: Flow })[] = [];
     // Only what opens something is a stop for the keyboard.
     const opens = { focusable: true, ariaRole: "button" } as const;
-    if (overview.clients.length === 0) cards.push({ id: "empty-devices", type: "empty", data: { label: "Pair a device to start" }, ...opens });
+    const stale = inventory?.stale ?? false;
+    const hasAmp = !!overview.amp && (overview.amp.state !== "off" || orbs.length > 0);
+    if (!hasAmp && overview.clients.length === 0) cards.push({ id: "empty-devices", type: "empty", data: { label: "Pair a device to start" }, ...opens });
     overview.clients.forEach((client, index) => {
       cards.push({ id: `device-${client.id}`, type: "device", data: { client, index } });
       wires.push({
@@ -620,8 +692,16 @@ export function Canvas({
         data: { ...flow((event) => event.capyId !== undefined), busy: capy.some(({ item }) => item.state === "running"), live: state === "running" },
       });
     }
-    cards.push({ id: "bridge", type: "bridge", data: { overview } });
-    if (fleet.length === 0 && capy.length === 0) cards.push({ id: "empty-vms", type: "empty", data: { label: "VMs appear when work starts" } });
+    if (hasAmp && overview.amp) {
+      const { state } = overview.amp;
+      cards.push({ id: "amp", type: "amp-source", data: { state, index: cards.length, stale } });
+      wires.push({ id: "edge-amp", source: "amp", target: "bridge", type: "flow", data: { flowing: false, live: state === "connected" } });
+    }
+    cards.push({ id: "bridge", type: "bridge", data: { overview, hasAmp } });
+    if (!fleet.length && !capy.length && !orbs.length) {
+      const label = !hasAmp ? "VMs appear when work starts" : stale ? "Orb status unavailable" : !inventory ? "Checking Agent37…" : "No Amp orbs or VMs yet";
+      cards.push({ id: "empty-vms", type: "empty", data: { label } });
+    }
     // A repository's VMs sit together, in the order it got them.
     const rank = (vm: VmInfo) => {
       const index = overview.projects.findIndex((project) => project.vmIds.includes(vm.id));
@@ -653,8 +733,14 @@ export function Canvas({
       cards.push({ id, type: "capy", data: { sandbox, index: vms.length + index, leaving } });
       if (!leaving) wires.push({ id: `edge-${id}`, source: "bridge", target: id, type: "flow", data: { ...traffic, busy: running, live: running }, zIndex: running || traffic.flowing ? -1 : -3 });
     });
+    orbs.forEach(({ item: orb, leaving }, index) => {
+      const id = `amp-${orb.id}`;
+      const live = !stale && orb.status === "running";
+      cards.push({ id, type: "amp", data: { orb, index: vms.length + capy.length + index, leaving, stale } });
+      if (!leaving) wires.push({ id: `edge-${id}`, source: "bridge", target: id, type: "flow", data: { flowing: false, live }, zIndex: live ? -2 : -3 });
+    });
     return { cards, wires };
-  }, [overview, fleet, capy, traffic, flowClock, selected]);
+  }, [overview, fleet, capy, orbs, inventory, traffic, flowClock, selected]);
 
   const places = useMemo(() => {
     const sized = cards.map((card): Card => ({ id: card.id, ...(sizes[card.id] ?? usualSizes[card.type]) }));
@@ -706,6 +792,7 @@ export function Canvas({
       <CanvasMenu overview={overview} target={overview.vms.find((entry) => entry.id === menuTarget) ?? null} onDetails={onSelect} onPair={onPair} onAct={onAct}>
         <Stacked.Provider value={narrow}>
           <ReactFlow
+            key={narrow ? "stacked" : "wide"}
             nodes={nodes}
             edges={edges}
             nodeTypes={nodeTypes}
